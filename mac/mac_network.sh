@@ -139,15 +139,15 @@ _is_terminal_network_proxy_on() {
 
 _show_terminal_network_proxy_status() {
     if _is_terminal_network_proxy_on "$1"; then
-        eval "echo \"terminal network [$2] proxy is already set on [\${$1}] ✅ \""
+        eval "echo \"terminal network [$1 = \${$1}] proxy is already set ✅ \""
     else
-        echo "terminal network [$2] proxy is not set ❌ "
+        echo "terminal network [$1] proxy is not set ❌ "
     fi
 }
 
 _set_terminal_network_proxy() {
     if _is_terminal_network_proxy_on "$1"; then
-        eval "echo \"terminal network [$4] proxy is already set on [\${$1}] ✅ \""
+        eval "echo \"terminal network [$1 = \${$1}] proxy is already set ✅ \""
         return 0
     fi
 
@@ -156,21 +156,22 @@ _set_terminal_network_proxy() {
     fi
 
     export $1=$4://$2:$3
-    eval "echo \"set terminal network [$4] proxy on [\${$1}] success! ✅ \""
+    eval "echo \"set terminal network [$1 = \${$1}] success! ✅ \""
 }
 
 _unset_terminal_network_proxy() {
     if ! _is_terminal_network_proxy_on "$1"; then
-        echo "terminal network [$2] proxy is not set ❌ "
+        echo "terminal network [$1] is not set ❌ "
         return 0
     fi
 
     unset $1
-    echo "unset terminal network [$2] proxy success! ✅ "
+    echo "unset terminal network [$1] success! ✅ "
 }
 
 nwterminalsocksproxystatus() {
     _show_terminal_network_proxy_status 'ALL_PROXY' 'socks5'
+    _show_terminal_network_proxy_status 'all_proxy' 'socks5'
 }
 
 # (1) 设置 socks5 代理时，ALL_PROXY 环境变量需大写
@@ -178,34 +179,43 @@ nwterminalsocksproxystatus() {
 #     这时可以设置下 http_proxy 和 https_proxy 环境变量试试
 nwterminalsocksproxyon() {
     _set_terminal_network_proxy 'ALL_PROXY' "$SOCKS_PROXY_HOST" "$SOCKS_PROXY_PORT" 'socks5'
+    _set_terminal_network_proxy 'all_proxy' "$SOCKS_PROXY_HOST" "$SOCKS_PROXY_PORT" 'socks5'
 }
 
 nwterminalsocksproxyoff() {
     _unset_terminal_network_proxy 'ALL_PROXY' 'socks5'
+    _unset_terminal_network_proxy 'all_proxy' 'socks5'
 }
 
 # 设置 http、https 代理时，http_proxy、https_proxy 环境变量在 mac 终端中只能小写(无论 shell 是 zsh、bash 还是其它的)
 nwterminalhttpproxystatus() {
     _show_terminal_network_proxy_status 'http_proxy' 'http'
+    _show_terminal_network_proxy_status 'HTTP_PROXY' 'http'
 }
 
 nwterminalhttpproxyon() {
     _set_terminal_network_proxy 'http_proxy' "$HTTP_PROXY_HOST" "$HTTP_PROXY_PORT" 'http'
+    _set_terminal_network_proxy 'HTTP_PROXY' "$HTTP_PROXY_HOST" "$HTTP_PROXY_PORT" 'http'
 }
 
 nwterminalhttpproxyoff() {
     _unset_terminal_network_proxy 'http_proxy' 'http'
+    _unset_terminal_network_proxy 'HTTP_PROXY' 'http'
 }
 
+# https_proxy 指的是 "访问 HTTPS 网站时走哪个代理"，所以仍然走 http://...
 nwterminalhttpsproxystatus() {
-    _show_terminal_network_proxy_status 'https_proxy' 'https'
+    _show_terminal_network_proxy_status 'https_proxy' 'http'
+    _show_terminal_network_proxy_status 'HTTPS_PROXY' 'http'
 }
 
 
 nwterminalhttpsproxyon() {
-    _set_terminal_network_proxy 'https_proxy' "$HTTPS_PROXY_HOST" "$HTTPS_PROXY_PORT" 'https'
+    _set_terminal_network_proxy 'https_proxy' "$HTTPS_PROXY_HOST" "$HTTPS_PROXY_PORT" 'http'
+    _set_terminal_network_proxy 'HTTPS_PROXY' "$HTTPS_PROXY_HOST" "$HTTPS_PROXY_PORT" 'http'
 }
 
 nwterminalhttpsproxyoff() {
-    _unset_terminal_network_proxy 'https_proxy' 'https'
+    _unset_terminal_network_proxy 'https_proxy' 'http'
+    _unset_terminal_network_proxy 'HTTPS_PROXY' 'http'
 }
