@@ -1,0 +1,961 @@
+#!/bin/bash
+# nwx - 网络工具统一入口
+#   route  静态路由管理
+#   ss     Shadowsocks(rust) 客户端
+#   gui    系统（网络设置）代理: socks / http / https
+#   term   终端环境变量代理（需要 shell 集成，见 `nwx help term`）
+# 运行 `nwx help` 查看用法
+
+VERSION="3.0.0"
+set -u
+
+ORIG_ARGS=("$@")
+SELF="${BASH_SOURCE[0]}"
+[[ $SELF == */* ]] || SELF="$(command -v "$SELF" 2>/dev/null || echo "./$SELF")"
+
+# ======================== 默认配置 ========================
+# 直接修改下面的默认值即可（不再读取任何配置文件）；网卡可在命令中用 -i 临时指定
+
+# --- route ---
+DEFAULT_INET_GW="172.20.10.1"     # route default 不带参数时使用的网关
+
+# --- ss ---
+SS_BIN="/Users/sharp/nm/sdk/ss/ssrust/bin/sslocal"
+SS_CFG="/Users/sharp/nm/sdk/ss/ssrust/cfg.json"
+SS_PID_FILE="/Users/sharp/Documents/caches/ss/ssrust/ss_rust_client.pid"
+AUTO_START_SS=1                   # 开启 gui/term 代理时，ss 客户端没运行就自动启动 (1/0)
+
+# --- gui / term ---
+# 默认网络服务名称（gui 不带 -i 时使用），可选值见 `nwx iface`，例如: "Wi-Fi"、"iPhone USB"
+NETWORK_INTERFACE="USB 10/100 LAN"
+SOCKS_PROXY_HOST="127.0.0.1"; SOCKS_PROXY_PORT="1086"
+HTTP_PROXY_HOST="127.0.0.1";  HTTP_PROXY_PORT="1088"
+HTTPS_PROXY_HOST="127.0.0.1"; HTTPS_PROXY_PORT="1088"
+# 系统代理的绕过域名
+BYPASS_DOMAINS=(
+  "localhost" "127.0.0.1" "::1" "*.local" "169.254.*"
+  "10.*" "172.16.*" "172.17.*" "172.18.*" "172.19.*"
+  "172.20.*" "172.21.*" "172.22.*" "172.23.*" "172.24.*"
+  "172.25.*" "172.26.*" "172.27.*" "172.28.*" "172.29.*"
+  "172.30.*" "172.31.*" "192.168.*" "fe80::%*"
+)
+
+INSTALL_PATH="$HOME/.local/bin/nwx"   # install 在此创建指向本脚本的软链接
+# =========================================================
+
+SS_PROC_NAME="$(basename "$SS_BIN")"
+
+# ======================== 通用函数 ========================
+die() { echo "错误: $*" >&2; exit 1; }
+msg() { echo "$@" >&2; }
+
+need_root() {
+  [ "$(id -u)" -eq 0 ] && return 0
+  exec sudo -E "$SELF" "${ORIG_ARGS[@]}"
+}
+
+valid_ip() {
+  local ip=$1 IFS=.
+  local -a o
+  read -r -a o <<<"$ip"
+  [ "${#o[@]}" -eq 4 ] || return 1
+  local x
+  for x in "${o[@]}"; do
+    [[ $x =~ ^[0-9]+$ ]] && [ "$x" -le 255 ] || return 1
+  done
+}
+
+normalize_net() { [[ $1 == */* ]] && echo "$1" || echo "$1/32"; }
+
+valid_cidr() {
+  local net=$1 mask
+  valid_ip "${net%/*}" || return 1
+  if [[ $net == */* ]]; then
+    mask=${net#*/}
+    [[ $mask =~ ^[0-9]+$ ]] && [ "$mask" -le 32 ] || return 1
+  fi
+}
+
+valid_host() { [[ $1 =~ ^[A-Za-z0-9._:-]+$ ]]; }
+valid_port() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
+
+# ======================== route：静态路由 ========================
+do_route_add() {
+  local net gw out
+  net=$(normalize_net "$1"); gw=$2
+  valid_cidr "$net" || { echo "网段格式不正确: $1" >&2; return 1; }
+
+  if out=$(route -n add -net "$net" "$gw" 2>&1); then
+    echo "已添加: $net -> $gw"
+  elif [[ $out == *"File exists"* ]]; then
+    if out=$(route -n change -net "$net" "$gw" 2>&1); then
+      echo "已更新: $net -> $gw"
+    else
+      echo "更新失败: $net -> $gw ($out)" >&2; return 1
+    fi
+  else
+    echo "添加失败: $net -> $gw ($out)" >&2
+    echo "  提示: 网关必须在某个直连网段内可达" >&2
+    return 1
+  fi
+}
+
+do_route_del() {
+  local net out
+  net=$(normalize_net "$1")
+  valid_cidr "$net" || { echo "网段格式不正确: $1" >&2; return 1; }
+  if out=$(route -n delete -net "$net" 2>&1); then
+    echo "已删除: $net"
+  else
+    echo "删除失败: $net ($out)" >&2; return 1
+  fi
+}
+
+route_cmd_add() {
+  local gw="" rc=0 n
+  local -a nets=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -g|--gateway) [ $# -ge 2 ] || die "$1 需要指定网关"; gw=$2; shift 2 ;;
+      -h|--help)    help_route; exit 0 ;;
+      -*)           die "未知选项: $1" ;;
+      *)            nets+=("$1"); shift ;;
+    esac
+  done
+  [ "${#nets[@]}" -gt 0 ] || { help_route >&2; exit 1; }
+  [ -n "$gw" ] || die "必须用 -g 指定网关，例如: nwx route add ${nets[0]} -g <网关>"
+  valid_ip "$gw" || die "网关格式不正确: $gw"
+
+  need_root
+  for n in "${nets[@]}"; do do_route_add "$n" "$gw" || rc=1; done
+  return $rc
+}
+
+route_cmd_delete() {
+  local rc=0 n
+  case ${1:-} in -h|--help) help_route; exit 0 ;; esac
+  [ $# -ge 1 ] || { help_route >&2; exit 1; }
+  need_root
+  for n in "$@"; do do_route_del "$n" || rc=1; done
+  return $rc
+}
+
+route_cmd_list() {
+  if [ $# -gt 0 ]; then
+    netstat -rn -f inet | grep -E "^Destination|$1"
+  else
+    netstat -rn -f inet
+  fi
+}
+
+route_cmd_check() {
+  valid_ip "${1:-}" || die "请提供合法 IP，例如: nwx route check 10.104.1.1"
+  route -n get "$1" | grep -E "route to|gateway|interface"
+}
+
+route_cmd_default() {
+  local gw=${1:-$DEFAULT_INET_GW} out
+  valid_ip "$gw" || die "网关格式不正确: $gw"
+  need_root
+  if out=$(route -n change default "$gw" 2>&1); then
+    echo "已设置 default -> $gw"
+  else
+    echo "设置失败: $out" >&2; return 1
+  fi
+}
+
+route_cmd_apply() {
+  local f="" rc=0 net gw ln=0 bad=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -f|--file) [ $# -ge 2 ] || die "$1 需要指定文件"; f=$2; shift 2 ;;
+      -h|--help) help_route; exit 0 ;;
+      *)         die "未知参数: $1" ;;
+    esac
+  done
+  [ -n "$f" ] || die "请用 -f 指定路由文件（每行一条: <网段> <网关>）"
+  [ -r "$f" ] || die "找不到路由文件: ${f}"
+
+  # 先检查每行都写了网关；有缺的就整体不执行，避免只应用一半
+  while read -r net gw _ || [ -n "${net:-}" ]; do
+    ln=$((ln+1))
+    [ -z "${net:-}" ] && continue
+    [[ $net == \#* ]] && continue
+    if [ -z "${gw:-}" ] || [[ $gw == \#* ]]; then
+      echo "第 ${ln} 行缺少网关: ${net}" >&2; bad=$((bad+1))
+    fi
+  done <"$f"
+  [ "$bad" -eq 0 ] || die "路由文件 ${f} 有 ${bad} 行未指定网关，未做任何修改（每行格式: <网段> <网关>）"
+
+  need_root
+  while read -r net gw _ || [ -n "${net:-}" ]; do
+    [ -z "${net:-}" ] && continue
+    [[ $net == \#* ]] && continue
+    do_route_add "$net" "$gw" || rc=1
+  done <"$f"
+  return $rc
+}
+
+cmd_route() {
+  local sub=${1:-help}; [ $# -gt 0 ] && shift
+  case $sub in
+    add)           route_cmd_add "$@" ;;
+    delete|del|rm) route_cmd_delete "$@" ;;
+    list|ls)       route_cmd_list "$@" ;;
+    check|get)     route_cmd_check "$@" ;;
+    default)       route_cmd_default "$@" ;;
+    apply)         route_cmd_apply "$@" ;;
+    help|-h|--help) help_route ;;
+    *) echo "未知子命令: route $sub" >&2; help_route >&2; exit 1 ;;
+  esac
+}
+
+# ======================== ss：Shadowsocks(rust) 客户端 ========================
+# 若 pid 文件对应的进程存在且确为 sslocal，输出 pid 并返回 0；否则清理失效 pid 文件并返回 1
+ss_pid() {
+  local pid
+  [ -f "$SS_PID_FILE" ] || return 1
+  pid=$(tr -d '[:space:]' < "$SS_PID_FILE")
+  [ -n "$pid" ] || return 1
+  if ps -p "$pid" -o comm= 2>/dev/null | grep -q "$SS_PROC_NAME"; then
+    echo "$pid"; return 0
+  fi
+  rm -f "$SS_PID_FILE"
+  return 1
+}
+
+# 从 sslocal 配置读出每个本地监听的代理类型，每行输出 "<地址>:<端口> <类型>"
+# 支持 locals 数组和旧版顶层 local_address/local_port 两种写法；未写 protocol 时按 sslocal 默认值 socks
+# 依赖 macOS 12+ 的 plutil -extract ... raw；读不出来时不输出（端口照常显示，只是不带类型）
+ss_local_protos() {
+  local n i proto addr port
+  [ -r "$SS_CFG" ] || return 0
+  command -v plutil >/dev/null 2>&1 || return 0
+  if n=$(plutil -extract locals raw -o - "$SS_CFG" 2>/dev/null); then
+    case $n in ''|*[!0-9]*) return 0 ;; esac
+    i=0
+    while [ "$i" -lt "$n" ]; do
+      port=$(plutil -extract "locals.$i.local_port" raw -o - "$SS_CFG" 2>/dev/null) || port=""
+      if [ -n "$port" ]; then
+        proto=$(plutil -extract "locals.$i.protocol" raw -o - "$SS_CFG" 2>/dev/null) || proto=socks
+        addr=$(plutil -extract "locals.$i.local_address" raw -o - "$SS_CFG" 2>/dev/null) || addr=""
+        echo "$addr:$port $proto"
+      fi
+      i=$((i+1))
+    done
+  elif port=$(plutil -extract local_port raw -o - "$SS_CFG" 2>/dev/null); then
+    proto=$(plutil -extract protocol raw -o - "$SS_CFG" 2>/dev/null) || proto=socks
+    addr=$(plutil -extract local_address raw -o - "$SS_CFG" 2>/dev/null) || addr=""
+    echo "$addr:$port $proto"
+  fi
+  return 0
+}
+
+# 列出 sslocal 正在监听的 TCP 地址并标注代理类型，如 "127.0.0.1:1086 (socks), 127.0.0.1:1088 (http)"
+# 先按 "地址:端口" 精确匹配配置；匹配不上（如配置写 0.0.0.0、lsof 显示 *）再只按端口匹配
+ss_ports() {
+  local map
+  map=$(ss_local_protos | tr '\n' ';')
+  lsof -nP -a -p "$1" -iTCP -sTCP:LISTEN 2>/dev/null \
+    | awk -v map="$map" '
+        BEGIN {
+          n = split(map, rows, ";")
+          for (i = 1; i <= n; i++) {
+            if (split(rows[i], f, " ") < 2) continue
+            full[f[1]] = f[2]; p = f[1]; sub(/.*:/, "", p); byport[p] = f[2]
+          }
+        }
+        NR > 1 {
+          a = $9; p = a; sub(/.*:/, "", p)
+          t = (a in full) ? full[a] : ((p in byport) ? byport[p] : "")
+          print (t == "" ? a : a " (" t ")")
+        }' \
+    | sort -u | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $0 } END { if (NR) print "" }'
+}
+
+# 先 TERM，等待最多 3 秒，仍未退出再 KILL
+kill_gracefully() {
+  local p i alive
+  for p in "$@"; do kill -TERM "$p" 2>/dev/null; done
+  i=0
+  while [ $i -lt 30 ]; do
+    alive=0
+    for p in "$@"; do ps -p "$p" >/dev/null 2>&1 && alive=1; done
+    [ $alive -eq 0 ] && return 0
+    sleep 0.1; i=$((i+1))
+  done
+  for p in "$@"; do kill -KILL "$p" 2>/dev/null; done
+}
+
+ss_cmd_status() {
+  local pid ports
+  if pid=$(ss_pid); then
+    ports=$(ss_ports "$pid")
+    echo "rust ss client 运行中 [$pid] ✅"
+    [ -n "$ports" ] && echo "  监听: $ports"
+    return 0
+  else
+    echo "rust ss client 未启动 ❌"
+    return 1
+  fi
+}
+
+ss_cmd_start() {
+  local pid stray i ports
+  [ -x "$SS_BIN" ] || die "找不到可执行文件: $SS_BIN"
+  [ -r "$SS_CFG" ] || die "找不到配置文件: $SS_CFG"
+
+  if pid=$(ss_pid); then
+    echo "rust ss client 已在运行 [$pid] ✅"
+    return 0
+  fi
+
+  # 清理没有 pid 文件的残留进程，避免端口冲突
+  stray=$(pgrep -x "$SS_PROC_NAME" 2>/dev/null | tr '\n' ' ')
+  if [ -n "${stray// /}" ]; then
+    echo "发现残留 $SS_PROC_NAME 进程 [${stray% }]，先清理"
+    # shellcheck disable=SC2086
+    kill_gracefully $stray
+  fi
+
+  mkdir -p "$(dirname "$SS_PID_FILE")"
+  "$SS_BIN" -c "$SS_CFG" --daemonize-pid "$SS_PID_FILE" || die "$SS_PROC_NAME 启动失败"
+
+  # 守护进程写 pid 文件有延迟，最多等 3 秒
+  pid=""; i=0
+  while [ $i -lt 30 ]; do
+    pid=$(ss_pid) && break
+    pid=""; sleep 0.1; i=$((i+1))
+  done
+  [ -n "$pid" ] || die "启动后未检测到运行中的进程，请检查配置: $SS_CFG"
+
+  echo "rust ss client 启动成功 [$pid] ✅"
+  ports=$(ss_ports "$pid")
+  [ -n "$ports" ] && echo "  监听: $ports"
+  return 0
+}
+
+ss_cmd_stop() {
+  local pid
+  if ! pid=$(ss_pid); then
+    echo "rust ss client 未启动 ❌"
+    return 0
+  fi
+  kill_gracefully "$pid"
+  rm -f "$SS_PID_FILE"
+  echo "rust ss client 已停止 [$pid] ✅"
+}
+
+ss_cmd_restart() { ss_cmd_stop; ss_cmd_start; }
+
+# 开启 gui/term 代理前确保 ss 客户端在运行；失败只警告，不阻止后续设置
+ensure_ss_running() {
+  [ "${AUTO_START_SS:-1}" = "1" ] || return 0
+  ss_pid >/dev/null 2>&1 && return 0
+  echo "ss 客户端未运行，自动启动..."
+  ( ss_cmd_start ) || echo "警告: ss 客户端启动失败，继续设置代理" >&2
+  return 0
+}
+
+cmd_ss() {
+  local sub=${1:-help}; [ $# -gt 0 ] && shift
+  case $sub in
+    start)   ss_cmd_start ;;
+    stop)    ss_cmd_stop ;;
+    restart) ss_cmd_restart ;;
+    status)  ss_cmd_status ;;
+    help|-h|--help) help_ss ;;
+    *) echo "未知子命令: ss $sub" >&2; help_ss >&2; exit 1 ;;
+  esac
+}
+
+# ======================== 代理公共：类型 / 参数 ========================
+kinds_of() { [ "$1" = all ] && echo "socks http https" || echo "$1"; }
+
+kind_host() {
+  case $1 in
+    socks) echo "$SOCKS_PROXY_HOST" ;;
+    http)  echo "$HTTP_PROXY_HOST" ;;
+    https) echo "$HTTPS_PROXY_HOST" ;;
+  esac
+}
+
+kind_port() {
+  case $1 in
+    socks) echo "$SOCKS_PROXY_PORT" ;;
+    http)  echo "$HTTP_PROXY_PORT" ;;
+    https) echo "$HTTPS_PROXY_PORT" ;;
+  esac
+}
+
+# 解析 [socks|http|https|all] [-i 网卡] [-H 主机] [-P 端口] [-h]
+# 结果放在全局变量 P_KIND P_IFACE P_IFACE_GIVEN P_HOST P_PORT P_HELP
+parse_proxy_args() {
+  P_KIND=all; P_IFACE="$NETWORK_INTERFACE"; P_IFACE_GIVEN=0; P_HOST=""; P_PORT=""; P_HELP=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -i|--iface) [ $# -ge 2 ] || die "$1 需要指定网卡"; P_IFACE=$2; P_IFACE_GIVEN=1; shift 2 ;;
+      -H|--host)  [ $# -ge 2 ] || die "$1 需要指定主机"; P_HOST=$2; shift 2 ;;
+      -P|--port)  [ $# -ge 2 ] || die "$1 需要指定端口"; P_PORT=$2; shift 2 ;;
+      -h|--help)  P_HELP=1; shift ;;
+      socks|http|https|all) P_KIND=$1; shift ;;
+      *) die "未知参数: $1" ;;
+    esac
+  done
+  if [ -n "$P_HOST$P_PORT" ] && [ "$P_KIND" = all ]; then
+    die "-H/-P 需要指定具体类型 (socks|http|https)"
+  fi
+  if [ -n "$P_HOST" ]; then valid_host "$P_HOST" || die "主机格式不正确: $P_HOST"; fi
+  if [ -n "$P_PORT" ]; then valid_port "$P_PORT" || die "端口格式不正确: $P_PORT"; fi
+  return 0
+}
+
+# ======================== gui：系统（网络设置）代理 ========================
+G_GET=""; G_SET=""; G_STATE=""
+gui_flags() {
+  case $1 in
+    socks) G_GET=-getsocksfirewallproxy; G_SET=-setsocksfirewallproxy; G_STATE=-setsocksfirewallproxystate ;;
+    http)  G_GET=-getwebproxy;           G_SET=-setwebproxy;           G_STATE=-setwebproxystate ;;
+    https) G_GET=-getsecurewebproxy;     G_SET=-setsecurewebproxy;     G_STATE=-setsecurewebproxystate ;;
+  esac
+}
+
+require_macos() {
+  command -v networksetup >/dev/null 2>&1 || die "找不到 networksetup，gui 命令仅支持 macOS"
+}
+
+check_iface() {
+  networksetup -listallnetworkservices 2>/dev/null | sed '1d; s/^\*//' | grep -Fxq -- "$1" \
+    || die "找不到网卡(网络服务): $1（运行 nwx iface 查看全部网卡，用 -i 指定）"
+}
+
+# gui_field <类型> <网卡> <字段: Enabled|Server|Port>
+gui_field() {
+  gui_flags "$1"
+  networksetup "$G_GET" "$2" 2>/dev/null | awk -F': ' -v k="$3" '$1==k{print $2; exit}'
+}
+
+gui_is_on() { [ "$(gui_field "$1" "$2" Enabled)" = "Yes" ]; }
+
+gui_set_one() {
+  local kind=$1 svc=$2 host=$3 port=$4
+  gui_flags "$kind"
+  if gui_is_on "$kind" "$svc" \
+     && [ "$(gui_field "$kind" "$svc" Server)" = "$host" ] \
+     && [ "$(gui_field "$kind" "$svc" Port)" = "$port" ]; then
+    echo "网卡 [$svc] 的 $kind 系统代理已是 [$host:$port] ✅"
+    return 0
+  fi
+  if networksetup "$G_SET" "$svc" "$host" "$port"; then
+    echo "已设置网卡 [$svc] 的 $kind 系统代理 [$host:$port] ✅"
+  else
+    echo "设置 $kind 系统代理失败 ❌" >&2; return 1
+  fi
+}
+
+gui_unset_one() {
+  local kind=$1 svc=$2
+  gui_flags "$kind"
+  if ! gui_is_on "$kind" "$svc"; then
+    echo "网卡 [$svc] 未设置 $kind 系统代理 ❌"
+    return 0
+  fi
+  # 注意顺序: -setXproxy 会顺带启用代理，所以必须先清空地址，再关闭开关
+  networksetup "$G_SET" "$svc" Empty Empty >/dev/null 2>&1
+  networksetup "$G_STATE" "$svc" off
+  echo "已取消网卡 [$svc] 的 $kind 系统代理 ✅"
+}
+
+gui_cmd_on() {
+  local k host port rc=0
+  parse_proxy_args "$@"
+  [ "$P_HELP" = 1 ] && { help_gui; exit 0; }
+  require_macos; check_iface "$P_IFACE"
+  ensure_ss_running
+  for k in $(kinds_of "$P_KIND"); do
+    host=${P_HOST:-$(kind_host "$k")}; port=${P_PORT:-$(kind_port "$k")}
+    gui_set_one "$k" "$P_IFACE" "$host" "$port" || rc=1
+  done
+  if networksetup -setproxybypassdomains "$P_IFACE" "${BYPASS_DOMAINS[@]}"; then
+    echo "已设置绕过域名 (${#BYPASS_DOMAINS[@]} 条) ✅"
+  else
+    rc=1
+  fi
+  return $rc
+}
+
+gui_cmd_off() {
+  local k svc rc=0
+  local targets=()
+  parse_proxy_args "$@"
+  [ "$P_HELP" = 1 ] && { help_gui; exit 0; }
+  [ -z "$P_HOST$P_PORT" ] || die "off 不需要 -H/-P"
+  require_macos
+  if [ "$P_IFACE_GIVEN" = 1 ]; then
+    check_iface "$P_IFACE"
+    targets=("$P_IFACE")
+  else
+    # 不带 -i：处理当前开着(所选类型)代理的网卡，即 on 时 -i 指定的那张；都没开则用默认网卡
+    while IFS= read -r svc; do
+      for k in $(kinds_of "$P_KIND"); do
+        if gui_is_on "$k" "$svc"; then targets+=("$svc"); break; fi
+      done
+    done < <(gui_list_services | sed 's/^\*//')
+    [ ${#targets[@]} -gt 0 ] || targets=("$NETWORK_INTERFACE")
+  fi
+  for svc in "${targets[@]}"; do
+    for k in $(kinds_of "$P_KIND"); do gui_unset_one "$k" "$svc" || rc=1; done
+    # 三种代理都关了才清空绕过域名，避免误伤仍在使用的代理
+    if ! gui_is_on socks "$svc" && ! gui_is_on http "$svc" && ! gui_is_on https "$svc"; then
+      networksetup -setproxybypassdomains "$svc" Empty
+    fi
+  done
+  return $rc
+}
+
+# 列出所有网络服务（去掉首行说明）；被禁用的服务名称前带 *
+gui_list_services() {
+  networksetup -listallnetworkservices 2>/dev/null | sed '1d'
+}
+
+# 单张网卡的详细状态（networksetup 原始输出）
+gui_status_detail() {
+  local svc=$1 k
+  for k in $(kinds_of "$P_KIND"); do
+    gui_flags "$k"
+    echo "=== [$svc] $k 系统代理状态 ==="
+    networksetup "$G_GET" "$svc"
+    echo
+  done
+  echo "=== [$svc] 绕过域名 ==="
+  networksetup -getproxybypassdomains "$svc"
+}
+
+# 单张网卡的简要状态：每种代理一行 + 绕过域名条数
+gui_status_brief() {
+  local svc=$1 note=$2 k info en server port n
+  echo "[$svc]$note"
+  for k in $(kinds_of "$P_KIND"); do
+    gui_flags "$k"
+    info=$(networksetup "$G_GET" "$svc" 2>/dev/null \
+      | awk -F': ' '$1=="Enabled"{e=$2} $1=="Server"{s=$2} $1=="Port"{p=$2} END{print e "|" s "|" p}')
+    IFS='|' read -r en server port <<<"$info"
+    if [ "$en" = "Yes" ]; then
+      printf '  %-6s ✅ %s:%s\n' "$k" "$server" "$port"
+    else
+      printf '  %-6s ❌ 未开启\n' "$k"
+    fi
+  done
+  n=$(networksetup -getproxybypassdomains "$svc" 2>/dev/null | grep -vc "aren't any" || true)
+  if [ "${n:-0}" -gt 0 ] 2>/dev/null; then
+    echo "  绕过域名: $n 条"
+  else
+    echo "  绕过域名: 无"
+  fi
+}
+
+gui_cmd_status() {
+  local line svc note
+  parse_proxy_args "$@"
+  [ "$P_HELP" = 1 ] && { help_gui; exit 0; }
+  require_macos
+  # 指定了 -i：只看这张网卡的详情
+  if [ "$P_IFACE_GIVEN" = 1 ]; then
+    check_iface "$P_IFACE"
+    gui_status_detail "$P_IFACE"
+    return 0
+  fi
+  # 未指定 -i：列出全部网卡的简要状态
+  echo "=== 全部网卡的系统代理状态（用 -i <网卡> 查看单张网卡详情）==="
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    svc=${line#\*}; note=""
+    if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
+    if [ "$svc" = "$NETWORK_INTERFACE" ]; then note="$note (默认)"; fi
+    gui_status_brief "$svc" "$note" </dev/null
+  done < <(gui_list_services)
+  return 0
+}
+
+cmd_gui() {
+  local sub=${1:-help}; [ $# -gt 0 ] && shift
+  case $sub in
+    on)     gui_cmd_on "$@" ;;
+    off)    gui_cmd_off "$@" ;;
+    status) gui_cmd_status "$@" ;;
+    help|-h|--help) help_gui ;;
+    *) echo "未知子命令: gui $sub" >&2; help_gui >&2; exit 1 ;;
+  esac
+}
+
+cmd_iface() {
+  require_macos
+  networksetup -listallnetworkservices
+  echo
+  echo "当前默认网卡: $NETWORK_INTERFACE"
+}
+
+# ======================== term：终端环境变量代理 ========================
+# 子进程无法修改父 shell 的环境变量，所以 on/off 的做法是:
+#   - 向 stdout 输出 export / unset 语句，向 stderr 输出提示信息
+#   - 由 shell 集成函数 (nwx shell-init) 或 eval "$(nwx term on)" 在当前 shell 中执行
+T_VARS=""; T_SCHEME=""
+term_vars() {
+  case $1 in
+    socks) T_VARS="ALL_PROXY all_proxy";     T_SCHEME=socks5 ;;
+    http)  T_VARS="http_proxy HTTP_PROXY";   T_SCHEME=http ;;
+    https) T_VARS="https_proxy HTTPS_PROXY"; T_SCHEME=http ;;   # https_proxy 指"访问 HTTPS 站点时用的代理"，协议仍是 http://
+  esac
+}
+
+hint_shell_init() {
+  local rc="~/.bashrc"
+  case ${SHELL:-} in */zsh) rc="~/.zshrc" ;; esac
+  cat >&2 <<EOF
+终端代理要修改当前 shell 的环境变量，需要先启用 shell 集成。在 $rc 中加入一行:
+
+    eval "\$(nwx shell-init)"
+
+然后重新打开终端（或执行 source ${rc}）。也可以临时使用:
+
+    eval "\$(nwx term on)"
+EOF
+}
+
+term_cmd_on() {
+  local k v host port
+  parse_proxy_args "$@"
+  [ "$P_HELP" = 1 ] && { help_term >&2; exit 0; }
+  [ "$P_IFACE_GIVEN" = 0 ] || die "term 不支持 -i"
+  if [ -t 1 ]; then hint_shell_init; exit 1; fi
+
+  ensure_ss_running >&2
+  for k in $(kinds_of "$P_KIND"); do
+    host=${P_HOST:-$(kind_host "$k")}; port=${P_PORT:-$(kind_port "$k")}
+    term_vars "$k"
+    for v in $T_VARS; do
+      printf "export %s='%s://%s:%s'\n" "$v" "$T_SCHEME" "$host" "$port"
+      msg "终端代理 [$v = $T_SCHEME://$host:$port] 已设置 ✅"
+    done
+  done
+}
+
+term_cmd_off() {
+  local k v
+  parse_proxy_args "$@"
+  [ "$P_HELP" = 1 ] && { help_term >&2; exit 0; }
+  [ "$P_IFACE_GIVEN" = 0 ] || die "term 不支持 -i"
+  [ -z "$P_HOST$P_PORT" ] || die "off 不需要 -H/-P"
+  if [ -t 1 ]; then hint_shell_init; exit 1; fi
+
+  for k in $(kinds_of "$P_KIND"); do
+    term_vars "$k"
+    for v in $T_VARS; do
+      if [ -n "${!v:-}" ]; then
+        echo "unset $v"
+        msg "已取消终端代理 [$v] ✅"
+      else
+        msg "终端代理 [$v] 未设置 ❌"
+      fi
+    done
+  done
+}
+
+# status 只读取继承来的环境变量，不需要 shell 集成
+term_cmd_status() {
+  local k v
+  parse_proxy_args "$@"
+  [ "$P_HELP" = 1 ] && { help_term; exit 0; }
+  for k in $(kinds_of "$P_KIND"); do
+    term_vars "$k"
+    for v in $T_VARS; do
+      if [ -n "${!v:-}" ]; then
+        echo "终端代理 [$v = ${!v}] 已设置 ✅"
+      else
+        echo "终端代理 [$v] 未设置 ❌"
+      fi
+    done
+  done
+}
+
+cmd_term() {
+  local sub=${1:-help}; [ $# -gt 0 ] && shift
+  case $sub in
+    on)     term_cmd_on "$@" ;;
+    off)    term_cmd_off "$@" ;;
+    status) term_cmd_status "$@" ;;
+    help|-h|--help) help_term ;;
+    *) echo "未知子命令: term $sub" >&2; help_term >&2; exit 1 ;;
+  esac
+}
+
+cmd_shell_init() {
+  cat <<'EOF'
+# nwx shell 集成：让 `nwx term on|off` 能修改当前 shell 的环境变量
+# 在 ~/.zshrc 或 ~/.bashrc 中加入: eval "$(nwx shell-init)"
+nwx() {
+  case "${1:-}:${2:-}" in
+    term:on|term:off)
+      local __nwx_code
+      __nwx_code="$(command nwx "$@")" || return $?
+      eval "$__nwx_code"
+      ;;
+    *)
+      command nwx "$@"
+      ;;
+  esac
+}
+EOF
+}
+
+# ======================== status / install ========================
+cmd_status() {
+  local k v svc any=0
+  echo "== Shadowsocks =="
+  ss_cmd_status
+  echo
+  if command -v networksetup >/dev/null 2>&1; then
+    echo "== 系统代理（已开启的网卡）=="
+    while IFS= read -r svc; do
+      for k in socks http https; do
+        if gui_is_on "$k" "$svc"; then
+          echo "  [$svc] $k: 开启 $(gui_field "$k" "$svc" Server):$(gui_field "$k" "$svc" Port) ✅"
+          any=1
+        fi
+      done
+    done < <(gui_list_services | sed 's/^\*//')
+    [ "$any" = 1 ] || echo "  所有网卡均未开启 ❌（默认网卡: ${NETWORK_INTERFACE}）"
+    echo
+  fi
+  echo "== 终端代理 (当前 shell) =="
+  for k in socks http https; do
+    term_vars "$k"
+    for v in $T_VARS; do
+      if [ -n "${!v:-}" ]; then echo "  $v = ${!v} ✅"; else echo "  $v 未设置 ❌"; fi
+    done
+  done
+  echo
+  echo "== IPv4 默认路由 =="
+  netstat -rn -f inet | awk '/^Destination/ || $1=="default"'
+  return 0
+}
+
+# 解析符号链接，输出脚本的真实绝对路径（macOS 自带 bash/readlink 不一定支持 -f）
+resolve_path() {
+  local p=$1 link dir
+  while [ -L "$p" ]; do
+    link=$(readlink "$p")
+    case $link in
+      /*) p=$link ;;
+      *)  p="$(dirname "$p")/$link" ;;
+    esac
+  done
+  dir=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P) || return 1
+  echo "${dir}/$(basename "$p")"
+}
+
+cmd_install() {
+  local real target dir rc rcname
+  real=$(resolve_path "$SELF") || die "无法解析脚本路径: ${SELF}"
+  target=$INSTALL_PATH
+  dir=$(dirname "$target")
+
+  [ -x "$real" ] || chmod +x "$real" || die "无法给 ${real} 添加执行权限"
+  mkdir -p "$dir" || die "无法创建目录: ${dir}"
+
+  if [ -L "$target" ]; then
+    if [ "$(resolve_path "$target")" = "$real" ]; then
+      echo "已安装，无需重复执行: ${target} -> ${real}"
+    else
+      ln -sfn "$real" "$target" || die "创建软链接失败"
+      echo "已更新软链接: ${target} -> ${real}"
+    fi
+  elif [ -e "$target" ]; then
+    die "${target} 已存在且不是软链接，请先手动删除或移走"
+  else
+    ln -s "$real" "$target" || die "创建软链接失败"
+    echo "已创建软链接: ${target} -> ${real}"
+  fi
+
+  # ~/.local/bin 不一定在 PATH 中
+  case ":${PATH}:" in
+    *":${dir}:"*) ;;
+    *)
+      case ${SHELL:-} in */zsh) rcname="~/.zshrc" ;; *) rcname="~/.bashrc" ;; esac
+      echo
+      echo "注意: ${dir} 不在 PATH 中，请在 ${rcname} 加入下面一行，然后重新打开终端:"
+      echo "    export PATH=\"${dir}:\$PATH\""
+      ;;
+  esac
+
+  # 旧版是复制安装到 /usr/local/bin，不会随脚本更新，还可能遮住新的软链接
+  if [ "/usr/local/bin/nwx" != "$target" ] && [ -e /usr/local/bin/nwx ]; then
+    echo
+    echo "发现旧版安装 /usr/local/bin/nwx（复制版），建议删除，避免遮住新的软链接:"
+    echo "    sudo rm /usr/local/bin/nwx"
+  fi
+
+  echo
+  echo "使用终端代理 (nwx term) 还需要启用 shell 集成，见: nwx help term"
+}
+
+cmd_uninstall() {
+  if [ -L "$INSTALL_PATH" ]; then
+    rm -f "$INSTALL_PATH" && echo "已删除软链接: ${INSTALL_PATH}（脚本源文件未动）"
+  elif [ -e "$INSTALL_PATH" ]; then
+    die "${INSTALL_PATH} 不是软链接，未删除"
+  else
+    echo "未安装: ${INSTALL_PATH}"
+  fi
+}
+
+# ======================== 帮助 ========================
+help_main() {
+  cat <<EOF
+nwx $VERSION - 网络工具统一入口
+
+用法: nwx <命令> [子命令] [参数]
+
+命令:
+  route <子命令>     静态路由管理（add / delete / list / check / default / apply）
+  ss <子命令>        Shadowsocks(rust) 客户端（start / stop / restart / status）
+  gui <子命令>       系统（网络设置）代理（on / off / status）
+  term <子命令>      终端环境变量代理（on / off / status），需 shell 集成
+  iface              列出所有网络服务（网卡）
+  status             总览：ss、系统代理、终端代理、默认路由
+  shell-init         输出 shell 集成代码（见 nwx help term）
+  install            在 ${INSTALL_PATH} 创建指向本脚本的软链接（只需一次，无需 sudo）
+  uninstall          删除软链接
+  help [route|ss|gui|term]   查看帮助
+
+示例:
+  nwx route add 10.104.0.0/16 -g 10.104.52.254
+  nwx ss start
+  nwx gui on                 # 系统代理 socks + http + https 全开
+  nwx gui off http           # 只关 http
+  nwx term on socks          # 当前终端设置 ALL_PROXY / all_proxy
+  nwx status
+EOF
+}
+
+help_route() {
+  cat <<EOF
+用法: nwx route <子命令> [参数]
+
+  add <网段>... -g <网关>   添加/更新路由，可一次写多个网段；必须用 -g 指定网关
+  delete <网段>...          删除路由（别名: del, rm）
+  list [关键字]             查看 IPv4 路由表（别名: ls），可按关键字过滤
+  check <IP>                查看某个 IP 实际走哪个网关/网卡（别名: get）
+  default [网关]            设置全局 default 网关，默认 $DEFAULT_INET_GW
+  apply -f <文件>           批量应用路由文件
+                            每行一条: <网段> <网关>（网关不能省略），# 开头为注释
+
+修改路由的命令会自动调用 sudo。
+网段写法: 10.104.0.0/16、192.168.1.0/24；不带掩码视为单个主机 (/32)
+
+示例:
+  nwx route add 10.104.0.0/16 -g 10.104.52.254
+  nwx route add 10.104.0.0/16 192.168.0.0/16 -g 10.104.52.254
+  nwx route delete 10.104.0.0/16
+  nwx route check 10.104.1.1
+EOF
+}
+
+help_ss() {
+  cat <<EOF
+用法: nwx ss <子命令>
+
+  start     启动客户端（已运行则跳过；会先清理残留进程）
+  stop      停止客户端（先 TERM，3 秒后仍未退出再 KILL）
+  restart   重启
+  status    查看运行状态和监听端口
+
+可执行文件: $SS_BIN
+配置文件:   $SS_CFG
+PID 文件:   $SS_PID_FILE
+以上路径在脚本顶部的默认配置中修改。ss 命令无需 sudo。
+EOF
+}
+
+help_gui() {
+  cat <<EOF
+用法: nwx gui <on|off|status> [socks|http|https|all] [选项]
+
+  on      设置系统代理并设置绕过域名；ss 没运行时自动启动（AUTO_START_SS=${AUTO_START_SS}）
+  off     取消系统代理；不带 -i 时自动处理当前开着代理的网卡（即 on 时 -i 指定的那张），
+          都没开则处理默认网卡；三种代理都关闭后才清空绕过域名
+  status  查看代理状态和绕过域名；不带 -i 时列出全部网卡的简要状态，带 -i 时显示该网卡详情
+
+类型默认 all（socks、http、https 一起处理）。
+
+选项:
+  -i, --iface <网卡>   网络服务名称，默认 "$NETWORK_INTERFACE"（nwx iface 查看全部）
+  -H, --host <主机>    代理主机，仅 on，需指定具体类型
+  -P, --port <端口>    代理端口，仅 on，需指定具体类型
+
+默认地址:
+  socks  $SOCKS_PROXY_HOST:$SOCKS_PROXY_PORT
+  http   $HTTP_PROXY_HOST:$HTTP_PROXY_PORT
+  https  $HTTPS_PROXY_HOST:$HTTPS_PROXY_PORT
+
+示例:
+  nwx gui on
+  nwx gui on socks -P 1080
+  nwx gui on -i "iPhone USB"     # 临时在手机热点网卡上开启
+  nwx gui off                    # 自动关闭上面开启的那张网卡
+  nwx gui off http -i "Wi-Fi"
+  nwx gui status socks
+  nwx gui status -i "iPhone USB"
+EOF
+}
+
+help_term() {
+  cat <<EOF
+用法: nwx term <on|off|status> [socks|http|https|all] [-H 主机] [-P 端口]
+
+  on      设置环境变量；ss 没运行时自动启动
+  off     取消环境变量
+  status  查看当前终端的代理环境变量
+
+类型对应的环境变量:
+  socks   ALL_PROXY / all_proxy        socks5://$SOCKS_PROXY_HOST:$SOCKS_PROXY_PORT
+  http    http_proxy / HTTP_PROXY      http://$HTTP_PROXY_HOST:$HTTP_PROXY_PORT
+  https   https_proxy / HTTPS_PROXY    http://$HTTPS_PROXY_HOST:$HTTPS_PROXY_PORT
+
+注意: on / off 需要修改"当前 shell"的环境变量，而 nwx 是独立进程，做不到。
+需要先启用 shell 集成（一次性设置）。在 ~/.zshrc（bash 用 ~/.bashrc）中加入:
+
+    eval "\$(nwx shell-init)"
+
+之后 nwx term on / off 就会在当前终端生效。不想装集成时可以手动:
+
+    eval "\$(nwx term on socks)"
+
+status 只读取环境变量，不需要集成。
+EOF
+}
+
+# ======================== 入口 ========================
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case $cmd in
+  route|r)            cmd_route "$@" ;;
+  ss)                 cmd_ss "$@" ;;
+  gui)                cmd_gui "$@" ;;
+  term)               cmd_term "$@" ;;
+  iface|ifaces)       cmd_iface ;;
+  status|st)          cmd_status ;;
+  shell-init)         cmd_shell_init ;;
+  install)            cmd_install ;;
+  uninstall)          cmd_uninstall ;;
+  help|-h|--help)
+    case ${1:-} in
+      route) help_route ;;
+      ss)    help_ss ;;
+      gui)   help_gui ;;
+      term)  help_term ;;
+      *)     help_main ;;
+    esac ;;
+  version|-v|--version) echo "nwx $VERSION" ;;
+  *) echo "未知命令: $cmd" >&2; help_main >&2; exit 1 ;;
+esac
+
