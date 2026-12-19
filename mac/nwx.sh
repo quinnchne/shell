@@ -17,7 +17,7 @@ SELF="${BASH_SOURCE[0]}"
 # 直接修改下面的默认值即可（不再读取任何配置文件）；网卡可在命令中用 -i 临时指定
 
 # --- route ---
-DEFAULT_INET_GW="172.20.10.1"     # route default 不带参数时使用的网关
+DEFAULT_INET_GW="172.20.10.1"     # route default 不带 -g 时使用的网关
 
 # --- ss ---
 SS_BIN="/Users/sharp/nm/sdk/ss/ssrust/bin/sslocal"
@@ -80,43 +80,117 @@ valid_host() { [[ $1 =~ ^[A-Za-z0-9._:-]+$ ]]; }
 valid_port() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
 
 # ======================== route：静态路由 ========================
+# 输出网络服务名，保留 networksetup 用 * 标记的禁用服务。
+network_service_names() {
+  networksetup -listallnetworkservices 2>/dev/null | sed '1d'
+}
+
+# 把用户传入的网络服务名或 BSD 设备名解析成网络服务名。
+# 例如: "iPhone USB" -> "iPhone USB"，en5 -> "iPhone USB"。
+iface_service_name() {
+  local name=$1 line svc
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    svc=${line#\*}
+    if [ "$svc" = "$name" ]; then
+      echo "$svc"
+      return 0
+    fi
+  done < <(network_service_names)
+
+  networksetup -listnetworkserviceorder 2>/dev/null | awk -v wanted="$name" '
+    /^\([0-9]+\) / {
+      service=$0
+      sub(/^\([0-9]+\) /, "", service)
+      sub(/^\*/, "", service)
+      next
+    }
+    /^\(Hardware Port: / && service != "" {
+      device=$0
+      sub(/^.*Device: /, "", device)
+      sub(/\).*$/, "", device)
+      if (device == wanted) { print service; exit }
+    }'
+}
+
+# 把网卡标识解析成 ifconfig 的设备名（如 en0），供 route -ifscope 使用：
+# route -ifscope 认的是设备名，不是 networksetup 的网络服务名，这里做一层转换，
+# 允许直接传设备名，或传 networksetup 的网络服务名（如 "iPhone USB"）
+iface_device() {
+  local name=$1 dev service
+  if ifconfig "$name" >/dev/null 2>&1; then
+    echo "$name"; return 0
+  fi
+  dev=$(networksetup -listallhardwareports 2>/dev/null | awk -v rp="$name" '
+    $0 == "Hardware Port: " rp { found=1; next }
+    found && /^Device: / { print $2; exit }
+    /^Hardware Port: / { found=0 }
+  ')
+  if [ -z "$dev" ]; then
+    service=$(iface_service_name "$name")
+    if [ -n "$service" ]; then
+      dev=$(networksetup -listnetworkserviceorder 2>/dev/null | awk -v wanted="$service" '
+        /^\([0-9]+\) / {
+          service=$0
+          sub(/^\([0-9]+\) /, "", service)
+          sub(/^\*/, "", service)
+          next
+        }
+        /^\(Hardware Port: / && service == wanted {
+          device=$0
+          sub(/^.*Device: /, "", device)
+          sub(/\).*$/, "", device)
+          print device
+          exit
+        }')
+    fi
+  fi
+  [ -n "$dev" ] || die "找不到网卡 \"$name\" 对应的系统设备名；用 nwx iface 查看网络服务名，或用 ifconfig 查看的设备名（如 en0）"
+  echo "$dev"
+}
+
 do_route_add() {
-  local net gw out
+  local net gw dev=${3:-} out
+  local -a ifopt=()
   net=$(normalize_net "$1"); gw=$2
   valid_cidr "$net" || { echo "网段格式不正确: $1" >&2; return 1; }
+  [ -n "$dev" ] && ifopt=(-ifscope "$dev")
 
-  if out=$(route -n add -net "$net" "$gw" 2>&1); then
-    echo "已添加: $net -> $gw"
+  if out=$(route -n add -net "$net" "$gw" "${ifopt[@]}" 2>&1); then
+    echo "已添加: $net -> $gw${dev:+ (限定网卡 $dev)}"
   elif [[ $out == *"File exists"* ]]; then
-    if out=$(route -n change -net "$net" "$gw" 2>&1); then
-      echo "已更新: $net -> $gw"
+    if out=$(route -n change -net "$net" "$gw" "${ifopt[@]}" 2>&1); then
+      echo "已更新: $net -> $gw${dev:+ (限定网卡 $dev)}"
     else
       echo "更新失败: $net -> $gw ($out)" >&2; return 1
     fi
   else
     echo "添加失败: $net -> $gw ($out)" >&2
-    echo "  提示: 网关必须在某个直连网段内可达" >&2
+    echo "  提示: 网关必须在某个直连网段内可达；若多张网卡网关地址相同，用 -i 指定网卡" >&2
     return 1
   fi
 }
 
 do_route_del() {
-  local net out
+  local net dev=${2:-} out
+  local -a ifopt=()
   net=$(normalize_net "$1")
   valid_cidr "$net" || { echo "网段格式不正确: $1" >&2; return 1; }
-  if out=$(route -n delete -net "$net" 2>&1); then
-    echo "已删除: $net"
+  [ -n "$dev" ] && ifopt=(-ifscope "$dev")
+  if out=$(route -n delete -net "$net" "${ifopt[@]}" 2>&1); then
+    echo "已删除: $net${dev:+ (限定网卡 $dev)}"
   else
     echo "删除失败: $net ($out)" >&2; return 1
   fi
 }
 
 route_cmd_add() {
-  local gw="" rc=0 n
+  local gw="" iface="" dev="" rc=0 n
   local -a nets=()
   while [ $# -gt 0 ]; do
     case $1 in
       -g|--gateway) [ $# -ge 2 ] || die "$1 需要指定网关"; gw=$2; shift 2 ;;
+      -i|--iface)   [ $# -ge 2 ] || die "$1 需要指定网卡"; iface=$2; shift 2 ;;
       -h|--help)    help_route; exit 0 ;;
       -*)           die "未知选项: $1" ;;
       *)            nets+=("$1"); shift ;;
@@ -125,18 +199,32 @@ route_cmd_add() {
   [ "${#nets[@]}" -gt 0 ] || { help_route >&2; exit 1; }
   [ -n "$gw" ] || die "必须用 -g 指定网关，例如: nwx route add ${nets[0]} -g <网关>"
   valid_ip "$gw" || die "网关格式不正确: $gw"
+  if [ -n "$iface" ]; then
+    dev=$(iface_device "$iface") || exit 1
+  fi
 
   need_root
-  for n in "${nets[@]}"; do do_route_add "$n" "$gw" || rc=1; done
+  for n in "${nets[@]}"; do do_route_add "$n" "$gw" "$dev" || rc=1; done
   return $rc
 }
 
 route_cmd_delete() {
-  local rc=0 n
-  case ${1:-} in -h|--help) help_route; exit 0 ;; esac
-  [ $# -ge 1 ] || { help_route >&2; exit 1; }
+  local rc=0 n iface="" dev=""
+  local -a nets=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -i|--iface) [ $# -ge 2 ] || die "$1 需要指定网卡"; iface=$2; shift 2 ;;
+      -h|--help)  help_route; exit 0 ;;
+      -*)         die "未知选项: $1" ;;
+      *)          nets+=("$1"); shift ;;
+    esac
+  done
+  [ "${#nets[@]}" -ge 1 ] || { help_route >&2; exit 1; }
+  if [ -n "$iface" ]; then
+    dev=$(iface_device "$iface") || exit 1
+  fi
   need_root
-  for n in "$@"; do do_route_del "$n" || rc=1; done
+  for n in "${nets[@]}"; do do_route_del "$n" "$dev" || rc=1; done
   return $rc
 }
 
@@ -154,7 +242,15 @@ route_cmd_check() {
 }
 
 route_cmd_default() {
-  local gw=${1:-$DEFAULT_INET_GW} out
+  local gw="$DEFAULT_INET_GW" out
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -g|--gateway) [ $# -ge 2 ] || die "$1 需要指定网关"; gw=$2; shift 2 ;;
+      -h|--help)    help_route; exit 0 ;;
+      -*)           die "未知选项: $1" ;;
+      *)            die "未知参数: $1（网关需用 -g 指定，例如: nwx route default -g $DEFAULT_INET_GW）" ;;
+    esac
+  done
   valid_ip "$gw" || die "网关格式不正确: $gw"
   need_root
   if out=$(route -n change default "$gw" 2>&1); then
@@ -603,10 +699,70 @@ cmd_gui() {
 }
 
 cmd_iface() {
-  require_macos
-  networksetup -listallnetworkservices
-  echo
-  echo "当前默认网卡（on 不带 -i 时使用，取列表中第一张）: $(default_iface)"
+  local sub=${1:-list} service target device output
+  if [ $# -gt 0 ]; then shift; fi
+  case $sub in
+    list|ls|help|-h|--help)
+      [ $# -eq 0 ] || die "用法: nwx iface [first <网卡> | disable-unless-needed <网卡>]"
+      if [ "$sub" = help ] || [ "$sub" = -h ] || [ "$sub" = --help ]; then
+        help_iface
+        return 0
+      fi
+      require_macos
+      networksetup -listallnetworkservices
+      echo
+      echo "当前默认网卡（on 不带 -i 时使用，取列表中第一张）: $(default_iface)"
+      ;;
+    first|move-first)
+      [ $# -eq 1 ] || die "用法: nwx iface first <网卡>"
+      require_macos
+      target=$1
+      service=$(iface_service_name "$target")
+      [ -n "$service" ] || die "找不到网络服务或设备 \"$target\"；运行 nwx iface 查看网络服务名"
+      output=$(networksetup -listallnetworkservices 2>/dev/null) || die "无法读取网络服务列表"
+      local -a services=()
+      while IFS= read -r service; do
+        [ -n "$service" ] || continue
+        services+=("${service#\*}")
+      done < <(printf '%s\n' "$output" | sed '1d')
+      service=$(iface_service_name "$target")
+      local -a ordered=("$service")
+      local item
+      for item in "${services[@]}"; do
+        [ "$item" = "$service" ] || ordered+=("$item")
+      done
+      if [ "${services[0]:-}" = "$service" ]; then
+        echo "网络服务 [$service] 已在第一位，无需调整"
+      else
+        need_root
+        if networksetup -ordernetworkservices "${ordered[@]}"; then
+          echo "已将网络服务 [$service] 调整到第一位"
+        else
+          die "调整网络服务顺序失败"
+        fi
+      fi
+      ;;
+    disable-unless-needed|enable-when-needed)
+      [ $# -eq 1 ] || die "用法: nwx iface disable-unless-needed <网卡>"
+      require_macos
+      target=$1
+      service=$(iface_service_name "$target")
+      [ -n "$service" ] || die "找不到网络服务 \"$target\"；运行 nwx iface 查看网络服务名"
+      device=$(iface_device "$service")
+      command -v scutil >/dev/null 2>&1 || die "找不到 scutil，无法修改网络接口选项"
+      output=$(scutil --disable-until-needed "$device" 2>&1) || die "$output"
+      if [[ $output == *" is on" ]]; then
+        need_root
+        output=$(scutil --disable-until-needed "$device" off 2>&1) || die "$output"
+        echo "已关闭 [$service] 的“需要时才启用”选项"
+      elif [[ $output == *" is off" ]]; then
+        echo "[$service] 的“需要时才启用”选项已关闭，无需调整"
+      else
+        die "无法确认 [$service] 的选项状态: $output"
+      fi
+      ;;
+    *) die "未知子命令: iface $sub；运行 nwx help iface 查看用法" ;;
+  esac
 }
 
 # ======================== term：终端环境变量代理 ========================
@@ -835,12 +991,12 @@ nwx $VERSION - 网络工具统一入口
   ss <子命令>        Shadowsocks(rust) 客户端（start / stop / restart / status）
   gui <子命令>       系统（网络设置）代理（on / off / status）
   term <子命令>      终端环境变量代理（on / off / status），需 shell 集成
-  iface              列出所有网络服务（网卡）
+  iface [子命令]     列出或调整网络服务（网卡）
   status             总览：ss、系统代理、终端代理、默认路由
   shell-init         输出 shell 集成代码（见 nwx help term）
   install            在 ${INSTALL_PATH} 创建指向本脚本的软链接（只需一次，无需 sudo）
   uninstall          删除软链接
-  help [route|ss|gui|term]   查看帮助
+  help [route|ss|gui|term|iface]   查看帮助
 
 示例:
   nwx route add 10.104.0.0/16 -g 10.104.52.254
@@ -856,21 +1012,28 @@ help_route() {
   cat <<EOF
 用法: nwx route <子命令> [参数]
 
-  add <网段>... -g <网关>   添加/更新路由，可一次写多个网段；必须用 -g 指定网关
-  delete <网段>...          删除路由（别名: del, rm）
-  list [关键字]             查看 IPv4 路由表（别名: ls），可按关键字过滤
-  check <IP>                查看某个 IP 实际走哪个网关/网卡（别名: get）
-  default [网关]            设置全局 default 网关，默认 $DEFAULT_INET_GW
-  apply -f <文件>           批量应用路由文件
-                            每行一条: <网段> <网关>（网关不能省略），# 开头为注释
+  add <网段>... -g <网关> [-i <网卡>]   添加/更新路由，可一次写多个网段；必须用 -g 指定网关
+                                      -i/--iface 可选：多张网卡网关地址相同时，用它把路由
+                                      限定到某张网卡（底层用 route -ifscope），避免走错网卡
+  delete <网段>... [-i <网卡>]          删除路由（别名: del, rm），-i 同上
+  list [关键字]                        查看 IPv4 路由表（别名: ls），可按关键字过滤
+  check <IP>                           查看某个 IP 实际走哪个网关/网卡（别名: get）
+  default [-g <网关>]                  设置全局 default 网关，默认 $DEFAULT_INET_GW（与 add/delete 一致，需用 -g 指定）
+  apply -f <文件>                      批量应用路由文件
+                                      每行一条: <网段> <网关>（网关不能省略），# 开头为注释
 
 修改路由的命令会自动调用 sudo。
 网段写法: 10.104.0.0/16、192.168.1.0/24；不带掩码视为单个主机 (/32)
+-i/--iface 可填 networksetup 的网络服务名（nwx iface 查看，如 "iPhone USB"），
+也可直接填 ifconfig 的设备名（如 en0）。
 
 示例:
   nwx route add 10.104.0.0/16 -g 10.104.52.254
   nwx route add 10.104.0.0/16 192.168.0.0/16 -g 10.104.52.254
+  nwx route add 172.20.0.0/16 -g 172.20.10.1 -i "iPhone USB"   # 网关冲突时用 -i 区分网卡
   nwx route delete 10.104.0.0/16
+  nwx route delete 172.20.0.0/16 -i "iPhone USB"
+  nwx route default -g 172.20.10.1
   nwx route check 10.104.1.1
 EOF
 }
@@ -888,6 +1051,23 @@ help_ss() {
 配置文件:   $SS_CFG
 PID 文件:   $SS_PID_FILE
 以上路径在脚本顶部的默认配置中修改。ss 命令无需 sudo。
+EOF
+}
+
+help_iface() {
+  cat <<'EOF'
+用法: nwx iface [子命令] [网卡]
+
+  (无参数)                              列出所有网络服务和当前顺序首位
+  first <网卡>                          将指定网络服务调整到网络服务顺序第一位
+  disable-unless-needed <网卡>          关闭指定接口的“需要时才启用”(Disable unless needed)
+
+网卡可填网络服务名（例如 "iPhone USB"）或 BSD 设备名（例如 en5）。
+修改网络设置需要管理员权限；macOS 会在需要时提示授权。
+
+示例:
+  nwx iface first "iPhone USB"
+  nwx iface disable-unless-needed "iPhone USB"
 EOF
 }
 
@@ -957,7 +1137,7 @@ case $cmd in
   ss)                 cmd_ss "$@" ;;
   gui)                cmd_gui "$@" ;;
   term)               cmd_term "$@" ;;
-  iface|ifaces)       cmd_iface ;;
+  iface|ifaces)       cmd_iface "$@" ;;
   status|st)          cmd_status ;;
   shell-init)         cmd_shell_init ;;
   install)            cmd_install ;;
@@ -968,6 +1148,7 @@ case $cmd in
       ss)    help_ss ;;
       gui)   help_gui ;;
       term)  help_term ;;
+      iface|ifaces) help_iface ;;
       *)     help_main ;;
     esac ;;
   version|-v|--version) echo "nwx $VERSION" ;;
