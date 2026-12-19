@@ -26,8 +26,8 @@ SS_PID_FILE="/Users/sharp/Documents/caches/ss/ssrust/ss_rust_client.pid"
 AUTO_START_SS=1                   # 开启 gui/term 代理时，ss 客户端没运行就自动启动 (1/0)
 
 # --- gui / term ---
-# 默认网络服务名称（gui 不带 -i 时使用），可选值见 `nwx iface`，例如: "Wi-Fi"、"iPhone USB"
-NETWORK_INTERFACE="USB 10/100 LAN"
+# 网络服务名称（即"网卡"）可在命令中用 -i 指定，可选值见 `nwx iface`，例如: "Wi-Fi"、"iPhone USB"
+# 不指定 -i 时的默认网卡是动态的：取 `nwx iface` 列表中排第一的网卡（见 default_iface 函数）
 SOCKS_PROXY_HOST="127.0.0.1"; SOCKS_PROXY_PORT="1086"
 HTTP_PROXY_HOST="127.0.0.1";  HTTP_PROXY_PORT="1088"
 HTTPS_PROXY_HOST="127.0.0.1"; HTTPS_PROXY_PORT="1088"
@@ -391,7 +391,7 @@ kind_port() {
 # 解析 [socks|http|https|all] [-i 网卡] [-H 主机] [-P 端口] [-h]
 # 结果放在全局变量 P_KIND P_IFACE P_IFACE_GIVEN P_HOST P_PORT P_HELP
 parse_proxy_args() {
-  P_KIND=all; P_IFACE="$NETWORK_INTERFACE"; P_IFACE_GIVEN=0; P_HOST=""; P_PORT=""; P_HELP=0
+  P_KIND=all; P_IFACE=""; P_IFACE_GIVEN=0; P_HOST=""; P_PORT=""; P_HELP=0
   while [ $# -gt 0 ]; do
     case $1 in
       -i|--iface) [ $# -ge 2 ] || die "$1 需要指定网卡"; P_IFACE=$2; P_IFACE_GIVEN=1; shift 2 ;;
@@ -457,20 +457,34 @@ gui_unset_one() {
   local kind=$1 svc=$2
   gui_flags "$kind"
   if ! gui_is_on "$kind" "$svc"; then
-    echo "网卡 [$svc] 未设置 $kind 系统代理 ❌"
+    echo "  未设置 $kind 系统代理 ，无需关闭 ❌"
     return 0
   fi
   # 注意顺序: -setXproxy 会顺带启用代理，所以必须先清空地址，再关闭开关
   networksetup "$G_SET" "$svc" Empty Empty >/dev/null 2>&1
   networksetup "$G_STATE" "$svc" off
-  echo "已取消网卡 [$svc] 的 $kind 系统代理 ✅"
+  echo "  已取消 $kind 系统代理 ✅"
+}
+
+# 单张网卡的关闭情况简要报告：逐个代理类型关闭 + 清空绕过域名
+gui_off_brief() {
+  local svc=$1 note=$2 k rc=0
+  echo "[$svc]$note"
+  for k in $(kinds_of "$P_KIND"); do gui_unset_one "$k" "$svc" || rc=1; done
+  # 三种代理都关了才清空绕过域名，避免误伤仍在使用的代理
+  if ! gui_is_on socks "$svc" && ! gui_is_on http "$svc" && ! gui_is_on https "$svc"; then
+    networksetup -setproxybypassdomains "$svc" Empty
+  fi
+  return $rc
 }
 
 gui_cmd_on() {
   local k host port rc=0
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_gui; exit 0; }
-  require_macos; check_iface "$P_IFACE"
+  require_macos
+  [ "$P_IFACE_GIVEN" = 1 ] || P_IFACE="$(default_iface)"
+  check_iface "$P_IFACE"
   ensure_ss_running
   for k in $(kinds_of "$P_KIND"); do
     host=${P_HOST:-$(kind_host "$k")}; port=${P_PORT:-$(kind_port "$k")}
@@ -485,37 +499,36 @@ gui_cmd_on() {
 }
 
 gui_cmd_off() {
-  local k svc rc=0
-  local targets=()
+  local svc line note def rc=0
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_gui; exit 0; }
   [ -z "$P_HOST$P_PORT" ] || die "off 不需要 -H/-P"
   require_macos
   if [ "$P_IFACE_GIVEN" = 1 ]; then
     check_iface "$P_IFACE"
-    targets=("$P_IFACE")
+    gui_off_brief "$P_IFACE" "" || rc=1
   else
-    # 不带 -i：处理当前开着(所选类型)代理的网卡，即 on 时 -i 指定的那张；都没开则用默认网卡
-    while IFS= read -r svc; do
-      for k in $(kinds_of "$P_KIND"); do
-        if gui_is_on "$k" "$svc"; then targets+=("$svc"); break; fi
-      done
-    done < <(gui_list_services | sed 's/^\*//')
-    [ ${#targets[@]} -gt 0 ] || targets=("$NETWORK_INTERFACE")
+    # 不带 -i：列出全部网卡的关闭情况（逐张网卡、逐种代理汇报）
+    def="$(default_iface)"
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      svc=${line#\*}; note=""
+      if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
+      if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
+      gui_off_brief "$svc" "$note" || rc=1
+    done < <(gui_list_services)
   fi
-  for svc in "${targets[@]}"; do
-    for k in $(kinds_of "$P_KIND"); do gui_unset_one "$k" "$svc" || rc=1; done
-    # 三种代理都关了才清空绕过域名，避免误伤仍在使用的代理
-    if ! gui_is_on socks "$svc" && ! gui_is_on http "$svc" && ! gui_is_on https "$svc"; then
-      networksetup -setproxybypassdomains "$svc" Empty
-    fi
-  done
   return $rc
 }
 
 # 列出所有网络服务（去掉首行说明）；被禁用的服务名称前带 *
 gui_list_services() {
   networksetup -listallnetworkservices 2>/dev/null | sed '1d'
+}
+
+# 未指定 -i 时的默认网卡：取 `nwx iface` 列表中排第一的网卡
+default_iface() {
+  gui_list_services | head -n1 | sed 's/^\*//'
 }
 
 # 单张网卡的详细状态（networksetup 原始输出）
@@ -555,7 +568,7 @@ gui_status_brief() {
 }
 
 gui_cmd_status() {
-  local line svc note
+  local line svc note def
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_gui; exit 0; }
   require_macos
@@ -567,11 +580,12 @@ gui_cmd_status() {
   fi
   # 未指定 -i：列出全部网卡的简要状态
   echo "=== 全部网卡的系统代理状态（用 -i <网卡> 查看单张网卡详情）==="
+  def="$(default_iface)"
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     svc=${line#\*}; note=""
     if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
-    if [ "$svc" = "$NETWORK_INTERFACE" ]; then note="$note (默认)"; fi
+    if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
     gui_status_brief "$svc" "$note" </dev/null
   done < <(gui_list_services)
   return 0
@@ -592,7 +606,7 @@ cmd_iface() {
   require_macos
   networksetup -listallnetworkservices
   echo
-  echo "当前默认网卡: $NETWORK_INTERFACE"
+  echo "当前默认网卡（on 不带 -i 时使用，取列表中第一张）: $(default_iface)"
 }
 
 # ======================== term：终端环境变量代理 ========================
@@ -724,7 +738,7 @@ cmd_status() {
         fi
       done
     done < <(gui_list_services | sed 's/^\*//')
-    [ "$any" = 1 ] || echo "  所有网卡均未开启 ❌（默认网卡: ${NETWORK_INTERFACE}）"
+    [ "$any" = 1 ] || echo "  所有网卡均未开启 ❌（默认网卡: $(default_iface)）"
     echo
   fi
   echo "== 终端代理 (当前 shell) =="
@@ -881,15 +895,16 @@ help_gui() {
   cat <<EOF
 用法: nwx gui <on|off|status> [socks|http|https|all] [选项]
 
-  on      设置系统代理并设置绕过域名；ss 没运行时自动启动（AUTO_START_SS=${AUTO_START_SS}）
+  on      设置系统代理并设置绕过域名；不带 -i 时使用 nwx iface 列表中第一张网卡；
+          ss 没运行时自动启动（AUTO_START_SS=${AUTO_START_SS}）
   off     取消系统代理；不带 -i 时自动处理当前开着代理的网卡（即 on 时 -i 指定的那张），
-          都没开则处理默认网卡；三种代理都关闭后才清空绕过域名
+          都没开则处理默认网卡（nwx iface 列表中第一张）；三种代理都关闭后才清空绕过域名
   status  查看代理状态和绕过域名；不带 -i 时列出全部网卡的简要状态，带 -i 时显示该网卡详情
 
 类型默认 all（socks、http、https 一起处理）。
 
 选项:
-  -i, --iface <网卡>   网络服务名称，默认 "$NETWORK_INTERFACE"（nwx iface 查看全部）
+  -i, --iface <网卡>   网络服务名称（nwx iface 查看全部）；不指定时 on/off 用动态默认网卡，status 显示全部
   -H, --host <主机>    代理主机，仅 on，需指定具体类型
   -P, --port <端口>    代理端口，仅 on，需指定具体类型
 
