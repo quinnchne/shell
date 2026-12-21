@@ -2,7 +2,7 @@
 # nwx - 网络工具统一入口
 #   route  静态路由管理
 #   ss     Shadowsocks(rust) 客户端
-#   gui proxy    系统（网络设置）代理: socks / http / https
+#   sys proxy    系统代理: socks / http / https
 #   term proxy   终端环境变量代理（需要 shell 集成，见 `nwx help term`）
 # 运行 `nwx help` 查看用法
 
@@ -23,9 +23,9 @@ DEFAULT_INET_GW="172.20.10.1"     # route default 不带 -g 时使用的网关
 SS_BIN="/Users/sharp/nm/sdk/ss/ssrust/bin/sslocal"
 SS_CFG="/Users/sharp/nm/sdk/ss/ssrust/cfg.json"
 SS_PID_FILE="/Users/sharp/Documents/caches/ss/ssrust/ss_rust_client.pid"
-AUTO_START_SS=1                   # 开启 gui/term 代理时，ss 客户端没运行就自动启动 (1/0)
+AUTO_START_SS=1                   # 开启 sys/term 代理时，ss 客户端没运行就自动启动 (1/0)
 
-# --- gui / term ---
+# --- sys / term ---
 # 网络服务名称（即"网卡"）可在命令中用 -i 指定，可选值见 `nwx iface`，例如: "Wi-Fi"、"iPhone USB"
 # 不指定 -i 时的默认网卡是动态的：取 `nwx iface` 列表中排第一的网卡（见 default_iface 函数）
 SOCKS_PROXY_HOST="127.0.0.1"; SOCKS_PROXY_PORT="1086"
@@ -450,7 +450,7 @@ ss_cmd_stop() {
 
 ss_cmd_restart() { ss_cmd_stop; ss_cmd_start; }
 
-# 开启 gui/term 代理前确保 ss 客户端在运行；失败只警告，不阻止后续设置
+# 开启 sys/term 代理前确保 ss 客户端在运行；失败只警告，不阻止后续设置
 ensure_ss_running() {
   [ "${AUTO_START_SS:-1}" = "1" ] || return 0
   ss_pid >/dev/null 2>&1 && return 0
@@ -528,7 +528,7 @@ parse_proxy_args() {
   return 0
 }
 
-# ======================== gui：系统（网络设置）代理 ========================
+# ======================== sys：系统代理 ========================
 G_GET=""; G_SET=""; G_STATE=""
 gui_flags() {
   case $1 in
@@ -539,7 +539,7 @@ gui_flags() {
 }
 
 require_macos() {
-  command -v networksetup >/dev/null 2>&1 || die "找不到 networksetup，gui 命令仅支持 macOS"
+  command -v networksetup >/dev/null 2>&1 || die "找不到 networksetup，sys 命令仅支持 macOS"
 }
 
 check_iface() {
@@ -575,13 +575,13 @@ gui_unset_one() {
   local kind=$1 svc=$2
   gui_flags "$kind"
   if ! gui_is_on "$kind" "$svc"; then
-    echo "  [$svc] 全局代理 [$kind] 未设置，无需关闭 ❌"
+      echo "  [$svc] 系统代理 [$kind] 未设置，无需关闭 ❌"
     return 0
   fi
   # 注意顺序: -setXproxy 会顺带启用代理，所以必须先清空地址，再关闭开关
   networksetup "$G_SET" "$svc" Empty Empty >/dev/null 2>&1
   networksetup "$G_STATE" "$svc" off
-  echo "  [$svc] 全局代理 [$kind] 已取消 ✅"
+  echo "  [$svc] 系统代理 [$kind] 已取消 ✅"
 }
 
 # 单张网卡的关闭情况简要报告：逐个代理类型关闭 + 清空绕过域名
@@ -596,10 +596,10 @@ gui_off_brief() {
   return $rc
 }
 
-gui_cmd_on() {
+sys_cmd_on() {
   local k host port rc=0
   parse_proxy_args "$@"
-  [ "$P_HELP" = 1 ] && { help_gui; exit 0; }
+  [ "$P_HELP" = 1 ] && { help_sys; exit 0; }
   require_macos
   [ "$P_IFACE_GIVEN" = 1 ] || P_IFACE="$(default_iface)"
   check_iface "$P_IFACE"
@@ -616,10 +616,10 @@ gui_cmd_on() {
   return $rc
 }
 
-gui_cmd_off() {
+sys_cmd_off() {
   local svc line note def rc=0
   parse_proxy_args "$@"
-  [ "$P_HELP" = 1 ] && { help_gui; exit 0; }
+  [ "$P_HELP" = 1 ] && { help_sys; exit 0; }
   [ -z "$P_HOST$P_PORT" ] || die "off 不需要 -H/-P"
   require_macos
   if [ "$P_IFACE_GIVEN" = 1 ]; then
@@ -657,9 +657,9 @@ gui_status_detail() {
     if [ "$en" = Yes ]; then
       server=$(gui_field "$k" "$svc" Server)
       port=$(gui_field "$k" "$svc" Port)
-      echo "[$svc] 全局代理 [$k] 已设置: $server:$port ✅"
+      echo "[$svc] 系统代理 [$k] 已设置: $server:$port ✅"
     else
-      echo "[$svc] 全局代理 [$k] 未设置 ❌"
+      echo "[$svc] 系统代理 [$k] 未设置 ❌"
     fi
   done
   echo "[$svc] 绕过域名:"
@@ -676,9 +676,9 @@ gui_status_brief() {
       | awk -F': ' '$1=="Enabled"{e=$2} $1=="Server"{s=$2} $1=="Port"{p=$2} END{print e "|" s "|" p}')
     IFS='|' read -r en server port <<<"$info"
     if [ "$en" = "Yes" ]; then
-      printf '  [%s] 全局代理 [%s] 已设置: %s:%s ✅\n' "$svc" "$k" "$server" "$port"
+      printf '  [%s] 系统代理 [%s] 已设置: %s:%s ✅\n' "$svc" "$k" "$server" "$port"
     else
-      printf '  [%s] 全局代理 [%s] 未设置 ❌\n' "$svc" "$k"
+      printf '  [%s] 系统代理 [%s] 未设置 ❌\n' "$svc" "$k"
     fi
   done
   n=$(networksetup -getproxybypassdomains "$svc" 2>/dev/null | grep -vc "aren't any" || true)
@@ -689,10 +689,10 @@ gui_status_brief() {
   fi
 }
 
-gui_cmd_status() {
+sys_cmd_status() {
   local line svc note def
   parse_proxy_args "$@"
-  [ "$P_HELP" = 1 ] && { help_gui; exit 0; }
+  [ "$P_HELP" = 1 ] && { help_sys; exit 0; }
   require_macos
   # 指定了 -i：只看这张网卡的详情
   if [ "$P_IFACE_GIVEN" = 1 ]; then
@@ -726,7 +726,7 @@ cmd_iface() {
       require_macos
       networksetup -listallnetworkservices
       echo
-      echo "当前默认网卡（gui proxy on 不带 -i 时使用，取列表中第一张）: $(default_iface)"
+      echo "当前默认网卡（sys proxy on 不带 -i 时使用，取列表中第一张）: $(default_iface)"
       ;;
     first|move-first)
       [ $# -eq 1 ] || die "用法: nwx iface first <网卡>"
@@ -837,9 +837,9 @@ term_cmd_off() {
     for v in ${(z)T_VARS}; do
       if [ -n "$(env_value "$v")" ]; then
         echo "unset $v"
-        msg "已取消全局代理 [$v] ✅"
+        msg "已取消终端代理 [$v] ✅"
       else
-        msg "全局代理 [$v] 未设置 ❌"
+        msg "终端代理 [$v] 未设置 ❌"
       fi
     done
   done
@@ -860,9 +860,9 @@ term_cmd_status() {
       fi
     done
     if [ -n "$value" ]; then
-      echo "全局代理 [$k] 已设置: $value ✅"
+      echo "终端代理 [$k] 已设置: $value ✅"
     else
-      echo "全局代理 [$k] 未设置 ❌"
+      echo "终端代理 [$k] 未设置 ❌"
     fi
   done
 }
@@ -888,28 +888,33 @@ EOF
 
 # ======================== status / install ========================
 cmd_status() {
-  local k v svc any=0
+  local k v svc note def
   echo "== Shadowsocks =="
   ss_cmd_status
   echo
   if command -v networksetup >/dev/null 2>&1; then
-    echo "== 系统代理（已开启的网卡）=="
+    echo "== 系统代理（各网卡）=="
+    def=$(default_iface)
     while IFS= read -r svc; do
-      for k in socks http https; do
-        if gui_is_on "$k" "$svc"; then
-          echo "  [$svc] 全局代理 [$k] 已设置: $(gui_field "$k" "$svc" Server):$(gui_field "$k" "$svc" Port) ✅"
-          any=1
-        fi
-      done
-    done < <(gui_list_services | sed 's/^\*//')
-    [ "$any" = 1 ] || echo "  所有网卡均未开启 ❌（默认网卡: $(default_iface)）"
+      [ -n "$svc" ] || continue
+      note=""
+      if [ "$def" = "$svc" ]; then note=" (默认)"; fi
+    echo "[$svc]$note"
+    for k in socks http https; do
+      if gui_is_on "$k" "$svc"; then
+        echo "  系统代理 [$k] 已设置: $(gui_field "$k" "$svc" Server):$(gui_field "$k" "$svc" Port) ✅"
+      else
+        echo "  系统代理 [$k] 未设置 ❌"
+      fi
+    done
+  done < <(gui_list_services | sed 's/^\*//')
     echo
   fi
   echo "== 终端代理 (当前 shell) =="
   for k in socks http https; do
     term_vars "$k"
     for v in ${(z)T_VARS}; do
-      if [ -n "$(env_value "$v")" ]; then echo "  全局代理 [$v] 已设置: $(env_value "$v") ✅"; else echo "  全局代理 [$v] 未设置 ❌"; fi
+      if [ -n "$(env_value "$v")" ]; then echo "  终端代理 [$v] 已设置: $(env_value "$v") ✅"; else echo "  终端代理 [$v] 未设置 ❌"; fi
     done
   done
   echo
@@ -997,20 +1002,20 @@ nwx $VERSION - 网络工具统一入口
 命令:
   route <子命令>     静态路由管理（add / delete / list / check / default / apply）
   ss <子命令>        Shadowsocks(rust) 客户端（start / stop / restart / status）
-  gui proxy          系统（网络设置）代理（on / off / status）
+  sys proxy          系统代理（on / off / status）
   term proxy         终端环境变量代理（on / off / status），开关需 shell 集成
   iface [子命令]     列出或调整网络服务（网卡）
   status             总览：ss、系统代理、终端代理、默认路由
   shell-init         输出 shell 集成代码（见 nwx help term）
   install            在 ${INSTALL_PATH} 创建指向本脚本的软链接（只需一次，无需 sudo）
   uninstall          删除软链接
-  help [route|ss|gui|term|iface]   查看帮助
+  help [route|ss|sys|term|iface]   查看帮助
 
 示例:
   nwx route add 10.104.0.0/16 -g 10.104.52.254
   nwx ss start
-  nwx gui proxy on           # 系统代理 socks + http + https 全开
-  nwx gui proxy off http     # 只关 http
+  nwx sys proxy on           # 系统代理 socks + http + https 全开
+  nwx sys proxy off http     # 只关 http
   nwx term proxy on socks    # 当前终端设置 ALL_PROXY / all_proxy
   nwx status
 EOF
@@ -1079,14 +1084,14 @@ help_iface() {
 EOF
 }
 
-help_gui() {
+help_sys() {
   cat <<EOF
-用法: nwx gui proxy <on|off|status> [socks|http|https|all] [选项]
+用法: nwx sys proxy <on|off|status> [socks|http|https|all] [选项]
 
   on      设置系统代理并设置绕过域名；不带 -i 时使用 nwx iface 列表中第一张网卡；
           ss 没运行时自动启动（AUTO_START_SS=${AUTO_START_SS}）
   off     取消系统代理；不带 -i 时处理全部网卡；三种代理都关闭后才清空绕过域名
-  status  查看全局代理状态和绕过域名；不带 -i 时列出全部网卡，带 -i 时查看单张网卡
+  status  查看系统代理状态和绕过域名；不带 -i 时列出全部网卡，带 -i 时查看单张网卡
 
 类型默认 all（socks、http、https 一起处理）。
 
@@ -1101,13 +1106,13 @@ help_gui() {
   https  $HTTPS_PROXY_HOST:$HTTPS_PROXY_PORT
 
 示例:
-  nwx gui proxy on
-  nwx gui proxy on socks -P 1080
-  nwx gui proxy on -i "iPhone USB"
-  nwx gui proxy off
-  nwx gui proxy off http -i "Wi-Fi"
-  nwx gui proxy status socks
-  nwx gui proxy status -i "iPhone USB"
+  nwx sys proxy on
+  nwx sys proxy on socks -P 1080
+  nwx sys proxy on -i "iPhone USB"
+  nwx sys proxy off
+  nwx sys proxy off http -i "Wi-Fi"
+  nwx sys proxy status socks
+  nwx sys proxy status -i "iPhone USB"
 EOF
 }
 
@@ -1146,7 +1151,7 @@ cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
   route|r)            cmd_route "$@" ;;
   ss)                 cmd_ss "$@" ;;
-  gui|term)           cmd_proxy "$cmd" "$@" ;;
+  sys|term)           cmd_proxy "$cmd" "$@" ;;
   iface|ifaces)       cmd_iface "$@" ;;
   status|st)          cmd_status ;;
   shell-init)         cmd_shell_init ;;
@@ -1156,7 +1161,7 @@ case $cmd in
     case ${1:-} in
       route) help_route ;;
       ss)    help_ss ;;
-      gui)   help_gui ;;
+      sys)   help_sys ;;
       term)  help_term ;;
       iface|ifaces) help_iface ;;
       *)     help_main ;;
