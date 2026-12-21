@@ -472,6 +472,9 @@ cmd_ss() {
 }
 
 # ======================== 代理公共：类型 / 参数 ========================
+# 动作 (on/off/status) 必须是最后一个 token，方便 ctrl+e 跳到行尾改最后一个词切换：
+#   nwx sys proxy socks on
+#   nwx sys proxy -i "Wi-Fi" off
 cmd_proxy() {
   local scope=$1
   shift
@@ -480,9 +483,13 @@ cmd_proxy() {
     proxy) shift ;;
     *) "help_$scope" >&2; return 1 ;;
   esac
-  local action=${1:-help}
+  if [ $# -eq 0 ]; then "help_$scope"; return 0; fi
+  local -a rest
+  rest=("$@")
+  local action=${rest[-1]}
+  if [ ${#rest[@]} -gt 1 ]; then rest=("${rest[1,-2]}"); else rest=(); fi
   case $action in
-    on|off|status) shift; "${scope}_cmd_${action}" "$@" ;;
+    on|off|status) "${scope}_cmd_${action}" "${rest[@]}" ;;
     help|-h|--help) "help_$scope" ;;
     *) "help_$scope" >&2; return 1 ;;
   esac
@@ -1015,8 +1022,8 @@ nwx $VERSION - 网络工具统一入口
   nwx route add 10.104.0.0/16 -g 10.104.52.254
   nwx ss start
   nwx sys proxy on           # 系统代理 socks + http + https 全开
-  nwx sys proxy off http     # 只关 http
-  nwx term proxy on socks    # 当前终端设置 ALL_PROXY / all_proxy
+  nwx sys proxy http off     # 只关 http
+  nwx term proxy socks on    # 当前终端设置 ALL_PROXY / all_proxy
   nwx status
 EOF
 }
@@ -1086,7 +1093,7 @@ EOF
 
 help_sys() {
   cat <<EOF
-用法: nwx sys proxy <on|off|status> [socks|http|https|all] [选项]
+用法: nwx sys proxy [socks|http|https|all] [选项] <on|off|status>
 
   on      设置系统代理并设置绕过域名；不带 -i 时使用 nwx iface 列表中第一张网卡；
           ss 没运行时自动启动（AUTO_START_SS=${AUTO_START_SS}）
@@ -1107,18 +1114,18 @@ help_sys() {
 
 示例:
   nwx sys proxy on
-  nwx sys proxy on socks -P 1080
-  nwx sys proxy on -i "iPhone USB"
+  nwx sys proxy socks -P 1080 on
+  nwx sys proxy -i "iPhone USB" on
   nwx sys proxy off
-  nwx sys proxy off http -i "Wi-Fi"
-  nwx sys proxy status socks
-  nwx sys proxy status -i "iPhone USB"
+  nwx sys proxy http -i "Wi-Fi" off
+  nwx sys proxy socks status
+  nwx sys proxy -i "iPhone USB" status
 EOF
 }
 
 help_term() {
   cat <<EOF
-用法: nwx term proxy <on|off|status> [socks|http|https|all] [-H 主机] [-P 端口]
+用法: nwx term proxy [socks|http|https|all] [-H 主机] [-P 端口] <on|off|status>
 
   on      设置环境变量；ss 没运行时自动启动
   off     取消环境变量
@@ -1136,11 +1143,11 @@ help_term() {
 
 启用后，nwx term proxy on 和 nwx term proxy off 会在当前终端生效。也可手动执行:
 
-    eval "\$(nwx term proxy on socks)"
+    eval "\$(nwx term proxy socks on)"
 
 示例:
-  nwx term proxy on socks
-  nwx term proxy off socks
+  nwx term proxy socks on
+  nwx term proxy socks off
   nwx term proxy status
 status 只读取环境变量，不需要集成。
 EOF
