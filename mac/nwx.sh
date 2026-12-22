@@ -6,7 +6,7 @@
 #   term-proxy   终端环境变量代理（需要 shell 集成，见 `nwx help term-proxy`）
 # 运行 `nwx help` 查看用法
 
-VERSION="3.1.0"
+VERSION="3.1.1"
 set -u
 
 ORIG_ARGS=("$@")
@@ -94,8 +94,13 @@ valid_host() {
   local host=$1 part
   if [[ $host != *:* ]]; then
     if [[ $host =~ ^[0-9.]+$ ]]; then valid_ip "$host"; return; fi
-    [[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*([.][A-Za-z0-9_][A-Za-z0-9_-]*)*$ ]]
-    return
+    [[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*([.][A-Za-z0-9_][A-Za-z0-9_-]*)*$ ]] || return 1
+    (( ${#host} <= 253 )) || return 1
+    local -a labels=( ${(s:.:)host} )
+    for part in "${labels[@]}"; do
+      (( ${#part} <= 63 )) && [[ $part != *- ]] || return 1
+    done
+    return 0
   fi
   if [[ $host == *.* ]]; then
     local ipv4=${host##*:}
@@ -113,6 +118,14 @@ valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]; }
 
 url_host() {
   [[ $1 == *:* && $1 != \[*\] ]] && printf '[%s]' "$1" || printf '%s' "$1"
+}
+
+# 判断代理地址是否指向本机。先验证 IPv4，避免 127.* 误匹配域名。
+is_local_proxy_host() {
+  local host=${1:l}
+  [[ $host == localhost || $host == ::1 || $host == 0:0:0:0:0:0:0:1 ]] && return 0
+  valid_ip "$host" || return 1
+  [[ $host == 127.* ]]
 }
 
 # macOS route 写入失败也可能返回 0。先检查诊断，再核对实际路由表。
@@ -170,29 +183,18 @@ route_verify() {
 }
 
 # ======================== route：静态路由 ========================
-# 输出网络服务名，保留 networksetup 用 * 标记的禁用服务。
-network_service_names() {
-  networksetup -listallnetworkservices 2>/dev/null | sed '1d'
-}
-
 # 把用户传入的网络服务名或 BSD 设备名解析成网络服务名。
+# 只读取一次服务顺序，同时支持服务名和设备名，并保留底层命令的失败状态。
 # 例如: "iPhone USB" -> "iPhone USB"，en5 -> "iPhone USB"。
 iface_service_name() {
-  local name=$1 line svc
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    svc=${line#\*}
-    if [ "$svc" = "$name" ]; then
-      echo "$svc"
-      return 0
-    fi
-  done < <(network_service_names)
-
-  networksetup -listnetworkserviceorder 2>/dev/null | awk -v wanted="$name" '
+  local name=$1 output
+  output=$(networksetup -listnetworkserviceorder 2>/dev/null) || return 1
+  printf '%s\n' "$output" | awk -v wanted="$name" '
     /^\([0-9]+\) / {
       service=$0
       sub(/^\([0-9]+\) /, "", service)
       sub(/^\*/, "", service)
+      if (service == wanted) { print service; exit }
       next
     }
     /^\(Hardware Port: / && service != "" {
@@ -328,18 +330,23 @@ route_cmd_delete() {
 }
 
 route_cmd_list() {
+  local output
   [ $# -le 1 ] || die "用法: nwx route list [关键字]"
+  output=$(netstat -rn -f inet) || { msg "无法读取 IPv4 路由表"; return 1; }
   if [ $# -eq 0 ]; then
-    netstat -rn -f inet
+    print -r -- "$output"
     return
   fi
-  # 按字面量匹配，避免关键字以 - 开头或含正则元字符时被 grep -E 误解析
-  netstat -rn -f inet | awk -v kw="$1" '/^Destination/ || index($0, kw)'
+  # 按字面量匹配，避免关键字以 - 开头或含正则元字符时被误解析
+  printf '%s\n' "$output" | awk -v kw="$1" '/^Destination/ || index($0, kw)'
 }
 
 route_cmd_check() {
-  valid_ip "${1:-}" || die "请提供合法 IP，例如: nwx route check 10.104.1.1"
-  route -n get "$1" | grep -E "route to|gateway|interface"
+  local output
+  [ $# -eq 1 ] || die "用法: nwx route check <IP>"
+  valid_ip "$1" || die "请提供合法 IP，例如: nwx route check 10.104.1.1"
+  output=$(route -n get "$1") || return $?
+  printf '%s\n' "$output" | grep -E "route to|gateway|interface"
 }
 
 route_cmd_default() {
@@ -420,7 +427,10 @@ cmd_route() {
     check|get)     route_cmd_check "$@" ;;
     default)       route_cmd_default "$@" ;;
     apply)         route_cmd_apply "$@" ;;
-    help|-h|--help) help_route ;;
+    help|-h|--help)
+      [ $# -eq 0 ] || die "用法: nwx route help"
+      help_route
+      ;;
     *) echo "未知子命令: route $sub" >&2; help_route >&2; exit 1 ;;
   esac
 }
@@ -532,8 +542,15 @@ ss_ports() {
 kill_gracefully() {
   local pid=$1 sig i ticks=30
   for sig in TERM KILL; do
-    ss_owned "$pid" || return 1
-    kill -"$sig" "$pid" || return 1
+    # 查询后进程可能恰好自行退出；只有 PID 仍存在时才视为失败。
+    if ! ss_owned "$pid"; then
+      kill -0 "$pid" 2>/dev/null || return 0
+      return 1
+    fi
+    if ! kill -"$sig" "$pid" 2>/dev/null; then
+      kill -0 "$pid" 2>/dev/null || return 0
+      return 1
+    fi
     for (( i=0; i<ticks; i++ )); do
       kill -0 "$pid" 2>/dev/null || return 0
       sleep 0.1
@@ -557,7 +574,7 @@ ss_cmd_status() {
       return 1
     fi
     msg "无法确定当前 ss 实例"
-    return 1
+    return 2
   fi
 }
 
@@ -617,9 +634,7 @@ ensure_ss_running() {
   local k host
   for k in ${(z)$(kinds_of "$P_KIND")}; do
     host=${P_HOST:-$(kind_host "$k")}
-    case ${host:l} in localhost|127.*|::1) ;;
-      *) continue ;;
-    esac
+    is_local_proxy_host "$host" || continue
     if ss_locked start >&2; then return 0; fi
     [[ $SS_STRICT == 0 ]] || { msg "ss 启动失败，未设置代理"; return 1; }
     msg "警告: ss 启动失败，继续设置代理"
@@ -631,9 +646,18 @@ ensure_ss_running() {
 cmd_ss() {
   local sub=${1:-help}; [ $# -gt 0 ] && shift
   case $sub in
-    start|stop|restart) ss_locked "$sub" ;;
-    status)  ss_cmd_status ;;
-    help|-h|--help) help_ss ;;
+    start|stop|restart)
+      [ $# -eq 0 ] || die "用法: nwx ss $sub"
+      ss_locked "$sub"
+      ;;
+    status)
+      [ $# -eq 0 ] || die "用法: nwx ss status"
+      ss_cmd_status
+      ;;
+    help|-h|--help)
+      [ $# -eq 0 ] || die "用法: nwx ss help"
+      help_ss
+      ;;
     *) echo "未知子命令: ss $sub" >&2; help_ss >&2; exit 1 ;;
   esac
 }
@@ -714,14 +738,9 @@ require_macos() {
 
 resolve_iface_service() {
   local svc
-  svc=$(iface_service_name "$1")
+  svc=$(iface_service_name "$1") || die "无法读取网络服务信息，请检查 networksetup 是否可用"
   [ -n "$svc" ] || die "找不到网卡(网络服务): $1（运行 nwx iface 查看全部网卡，用 -i 指定）"
   echo "$svc"
-}
-
-check_iface() {
-  networksetup -listallnetworkservices 2>/dev/null | sed '1d; s/^\*//' | grep -Fxq -- "$1" \
-    || die "找不到网卡(网络服务): $1（运行 nwx iface 查看全部网卡，用 -i 指定）"
 }
 
 # gui_field <类型> <网卡> <字段: Enabled|Server|Port>
@@ -802,8 +821,7 @@ sys_cmd_on() {
   if [ "$P_IFACE_GIVEN" = 1 ]; then
     P_IFACE=$(resolve_iface_service "$P_IFACE") || exit 1
   else
-    P_IFACE="$(default_iface)"
-    check_iface "$P_IFACE"
+    P_IFACE=$(default_iface) || die "无法读取网络服务列表或确定默认网卡"
   fi
   ensure_ss_running || return $?
   for k in ${(z)$(kinds_of "$P_KIND")}; do
@@ -813,19 +831,23 @@ sys_cmd_on() {
   if [ "$rc" -eq 0 ]; then
     local -a merged_bypass=()
     local existing_out d
-    if existing_out=$(LC_ALL=C networksetup -getproxybypassdomains "$P_IFACE" 2>/dev/null); then
-      while IFS= read -r d; do
-        [ -n "$d" ] || continue
-        [[ $d == *"aren't any"* ]] && continue
-        (( ${merged_bypass[(Ie)$d]} )) || merged_bypass+=("$d")
-      done <<<"$existing_out"
+    # 读取失败时绝不能继续写默认列表，否则可能覆盖用户已有的绕过域名。
+    if ! existing_out=$(LC_ALL=C networksetup -getproxybypassdomains "$P_IFACE" 2>/dev/null); then
+      msg "读取网卡 [$P_IFACE] 的现有绕过域名失败，未修改绕过域名 ❌"
+      return 1
     fi
+    while IFS= read -r d; do
+      [ -n "$d" ] || continue
+      [[ $d == *"aren't any"* ]] && continue
+      (( ${merged_bypass[(Ie)$d]} )) || merged_bypass+=("$d")
+    done <<<"$existing_out"
     for d in "${BYPASS_DOMAINS[@]}"; do
       (( ${merged_bypass[(Ie)$d]} )) || merged_bypass+=("$d")
     done
     if networksetup -setproxybypassdomains "$P_IFACE" "${merged_bypass[@]}"; then
       echo "已设置绕过域名 (${#merged_bypass[@]} 条) ✅"
     else
+      msg "设置网卡 [$P_IFACE] 的绕过域名失败 ❌"
       rc=1
     fi
   fi
@@ -833,7 +855,7 @@ sys_cmd_on() {
 }
 
 sys_cmd_off() {
-  local svc line note def rc=0
+  local svc line note def rc=0 services_out
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_sys; exit 0; }
   [ -z "$P_HOST$P_PORT" ] || die "off 不需要 -H/-P"
@@ -842,37 +864,48 @@ sys_cmd_off() {
     P_IFACE=$(resolve_iface_service "$P_IFACE") || exit 1
     gui_off_brief "$P_IFACE" "" || rc=1
   else
-    # 不带 -i：列出全部网卡的关闭情况（逐张网卡、逐种代理汇报）
-    def="$(default_iface)"
+    # 同一次操作复用服务列表快照，避免重复查询及进程替换吞掉错误。
+    services_out=$(gui_list_services) || { msg "无法读取网络服务列表，未关闭任何系统代理 ❌"; return 1; }
+    def=$(default_iface_from_list "$services_out") || { msg "网络服务列表为空，未关闭任何系统代理 ❌"; return 1; }
     while IFS= read -r line; do
       [ -n "$line" ] || continue
       svc=${line#\*}; note=""
       if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
       if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
       gui_off_brief "$svc" "$note" || rc=1
-    done < <(gui_list_services)
+    done <<<"$services_out"
   fi
   return $rc
 }
 
-# 列出所有网络服务（去掉首行说明）；被禁用的服务名称前带 *
+# 列出所有网络服务（去掉首行说明）；被禁用的服务名称前带 *。
+# 不用 networksetup | sed 直接掩盖底层错误。
 gui_list_services() {
-  networksetup -listallnetworkservices 2>/dev/null | sed '1d'
+  local output
+  output=$(networksetup -listallnetworkservices 2>/dev/null) || return 1
+  printf '%s\n' "$output" | sed '1d'
 }
 
-# 未指定 -i 时的默认网卡：取 `nwx iface` 列表中排第一个"未禁用"的网卡；
-# 若全部已禁用（极端情况），回退到列表第一项
-default_iface() {
-  local line
+# 从已读取的列表确定默认网卡：第一张未禁用的网卡；全部禁用时回退到第一项。
+default_iface_from_list() {
+  local list=$1 line fallback=""
   while IFS= read -r line; do
     [ -n "$line" ] || continue
+    [ -n "$fallback" ] || fallback=${line#\*}
     case $line in
       \**) continue ;;
     esac
-    echo "$line"
+    print -r -- "$line"
     return 0
-  done < <(gui_list_services)
-  gui_list_services | head -n1 | sed 's/^\*//'
+  done <<<"$list"
+  [ -n "$fallback" ] || return 1
+  print -r -- "$fallback"
+}
+
+default_iface() {
+  local services_out
+  services_out=$(gui_list_services) || return 1
+  default_iface_from_list "$services_out"
 }
 
 # 单张网卡的详细状态（networksetup 原始输出）
@@ -895,7 +928,8 @@ gui_status_detail() {
 
 # 单张网卡的简要状态：每种代理一行 + 绕过域名条数
 gui_status_brief() {
-  local svc=$1 note=$2 kinds=${3:-${P_KIND:-all}} k info en server port n rc=0
+  local svc=$1 note=$2 kinds=${3:-${P_KIND:-all}} k info en server port n=0 rc=0
+  local bypass_out d
   echo "[$svc]$note"
   for k in ${(z)$(kinds_of "$kinds")}; do
     gui_flags "$k"
@@ -912,17 +946,26 @@ gui_status_brief() {
       printf '  [%s] 系统代理 [%s] 未设置 ❌\n' "$svc" "$k"
     fi
   done
-  n=$(LC_ALL=C networksetup -getproxybypassdomains "$svc" 2>/dev/null | grep -vc "aren't any" || true)
-  if [ "${n:-0}" -gt 0 ] 2>/dev/null; then
-    echo "  绕过域名: $n 条"
+  if bypass_out=$(LC_ALL=C networksetup -getproxybypassdomains "$svc" 2>/dev/null); then
+    while IFS= read -r d; do
+      [ -n "$d" ] || continue
+      [[ $d == *"aren't any"* ]] && continue
+      n=$((n+1))
+    done <<<"$bypass_out"
+    if [ "$n" -gt 0 ]; then
+      echo "  绕过域名: $n 条"
+    else
+      echo "  绕过域名: 无"
+    fi
   else
-    echo "  绕过域名: 无"
+    echo "  [$svc] 绕过域名读取失败 ❌" >&2
+    rc=1
   fi
   return $rc
 }
 
 sys_cmd_status() {
-  local line svc note def rc=0
+  local line svc note def rc=0 services_out
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_sys; exit 0; }
   [ -z "$P_HOST$P_PORT" ] || die "status 不需要 -H/-P"
@@ -935,19 +978,20 @@ sys_cmd_status() {
   fi
   # 未指定 -i：列出全部网卡的简要状态
   echo "=== 全部网卡的系统代理状态（用 -i <网卡> 查看单张网卡详情）==="
-  def="$(default_iface)"
+  services_out=$(gui_list_services) || { msg "无法读取网络服务列表 ❌"; return 1; }
+  def=$(default_iface_from_list "$services_out") || { msg "网络服务列表为空 ❌"; return 1; }
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     svc=${line#\*}; note=""
     if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
     if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
     gui_status_brief "$svc" "$note" "$P_KIND" </dev/null || rc=1
-  done < <(gui_list_services)
+  done <<<"$services_out"
   return $rc
 }
 
 cmd_iface() {
-  local sub=${1:-list} service target device output
+  local sub=${1:-list} service target device output services_out def
   if [ $# -gt 0 ]; then shift; fi
   case $sub in
     list|ls|help|-h|--help)
@@ -957,23 +1001,27 @@ cmd_iface() {
         return 0
       fi
       require_macos
-      networksetup -listallnetworkservices
+      output=$(networksetup -listallnetworkservices 2>/dev/null) || die "无法读取网络服务列表"
+      services_out=$(printf '%s\n' "$output" | sed '1d') || die "无法解析网络服务列表"
+      def=$(default_iface_from_list "$services_out") || die "网络服务列表为空"
+      print -r -- "$output"
       echo
-      echo "当前默认网卡（sys-proxy on 不带 -i 时使用，取列表中第一张未禁用的网卡）: $(default_iface)"
+      echo "当前默认网卡（sys-proxy on 不带 -i 时使用，取列表中第一张未禁用的网卡）: $def"
       ;;
     first|move-first)
       [ $# -eq 1 ] || die "用法: nwx iface first <网卡>"
       require_macos
       target=$1
-      service=$(iface_service_name "$target")
+      service=$(iface_service_name "$target") || die "无法读取网络服务信息"
       [ -n "$service" ] || die "找不到网络服务或设备 \"$target\"；运行 nwx iface 查看网络服务名"
       output=$(networksetup -listallnetworkservices 2>/dev/null) || die "无法读取网络服务列表"
+      services_out=$(printf '%s\n' "$output" | sed '1d') || die "无法解析网络服务列表"
       local -a services=()
       local svc_line
       while IFS= read -r svc_line; do
         [ -n "$svc_line" ] || continue
         services+=("${svc_line#\*}")
-      done < <(printf '%s\n' "$output" | sed '1d')
+      done <<<"$services_out"
       local -a ordered=("$service")
       local item
       for item in "${services[@]}"; do
@@ -994,7 +1042,7 @@ cmd_iface() {
       [ $# -eq 1 ] || die "用法: nwx iface disable-unless-needed <网卡>"
       require_macos
       target=$1
-      service=$(iface_service_name "$target")
+      service=$(iface_service_name "$target") || die "无法读取网络服务信息"
       [ -n "$service" ] || die "找不到网络服务 \"$target\"；运行 nwx iface 查看网络服务名"
       device=$(iface_device "$service") || exit 1
       command -v scutil >/dev/null 2>&1 || die "找不到 scutil，无法修改网络接口选项"
@@ -1013,7 +1061,7 @@ cmd_iface() {
       [ $# -eq 1 ] || die "用法: nwx iface enable-when-needed <网卡>"
       require_macos
       target=$1
-      service=$(iface_service_name "$target")
+      service=$(iface_service_name "$target") || die "无法读取网络服务信息"
       [ -n "$service" ] || die "找不到网络服务 \"$target\"；运行 nwx iface 查看网络服务名"
       device=$(iface_device "$service") || exit 1
       command -v scutil >/dev/null 2>&1 || die "找不到 scutil，无法修改网络接口选项"
@@ -1059,7 +1107,7 @@ EOF
 }
 
 term_cmd_on() {
-  local k v host port
+  local k v host port url_host_value
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_term >&2; exit 0; }
   [ "$P_IFACE_GIVEN" = 0 ] || die "term 不支持 -i"
@@ -1069,7 +1117,6 @@ term_cmd_on() {
   for k in ${(z)$(kinds_of "$P_KIND")}; do
     host=${P_HOST:-$(kind_host "$k")}; port=${P_PORT:-$(kind_port "$k")}
     term_vars "$k"
-    local url_host_value
     url_host_value=$(url_host "$host")
     for v in ${(z)T_VARS}; do
       printf "export %s='%s://%s:%s'\n" "$v" "$T_SCHEME" "$url_host_value" "$port"
@@ -1148,6 +1195,7 @@ term_cmd_status() {
 }
 
 cmd_shell_init() {
+  [ $# -eq 0 ] || die "用法: nwx shell-init"
   cat <<'EOF'
 # nwx shell 集成：让 `nwx term-proxy on|off` 能修改当前 shell 的环境变量
 # 在 ~/.zshrc 中加入: eval "$(nwx shell-init)"
@@ -1173,21 +1221,35 @@ EOF
 
 # ======================== status / install ========================
 cmd_status() {
-  local k v line svc note def
+  local k v line svc note def rc=0 ss_rc route_out services_out
+  [ $# -eq 0 ] || die "用法: nwx status"
   echo "== Shadowsocks =="
-  ss_cmd_status
+  # “未启动”是正常状态；无法查询进程归属才是真正的错误。
+  ss_cmd_status || {
+    ss_rc=$?
+    [ "$ss_rc" -eq 1 ] || rc=1
+  }
   echo
   if command -v networksetup >/dev/null 2>&1; then
     echo "== 系统代理（各网卡）=="
-    def=$(default_iface)
-    while IFS= read -r line; do
-      [ -n "$line" ] || continue
-      svc=${line#\*}
-      note=""
-      if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
-      if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
-      gui_status_brief "$svc" "$note" all </dev/null || true
-    done < <(gui_list_services)
+    if services_out=$(gui_list_services); then
+      if def=$(default_iface_from_list "$services_out"); then
+        while IFS= read -r line; do
+          [ -n "$line" ] || continue
+          svc=${line#\*}
+          note=""
+          if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
+          if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
+          gui_status_brief "$svc" "$note" all </dev/null || rc=1
+        done <<<"$services_out"
+      else
+        msg "网络服务列表为空 ❌"
+        rc=1
+      fi
+    else
+      msg "无法读取网络服务列表 ❌"
+      rc=1
+    fi
     echo
   fi
   echo "== 终端代理 (当前 shell) =="
@@ -1199,8 +1261,13 @@ cmd_status() {
   done
   echo
   echo "== IPv4 默认路由 =="
-  netstat -rn -f inet | awk '/^Destination/ || $1=="default"'
-  return 0
+  if route_out=$(netstat -rn -f inet); then
+    printf '%s\n' "$route_out" | awk '/^Destination/ || $1=="default"' || { msg "无法解析 IPv4 默认路由 ❌"; rc=1; }
+  else
+    msg "无法读取 IPv4 路由表 ❌"
+    rc=1
+  fi
+  return $rc
 }
 
 # 解析符号链接，输出脚本的真实绝对路径。
@@ -1220,7 +1287,8 @@ resolve_path() {
 }
 
 cmd_install() {
-  local real target dir rc rcname
+  local real target dir rcname
+  [ $# -eq 0 ] || die "用法: nwx install"
   real=$(resolve_path "$SELF") || die "无法解析脚本路径: ${SELF}"
   target=$INSTALL_PATH
   dir=$(dirname "$target")
@@ -1265,6 +1333,7 @@ cmd_install() {
 }
 
 cmd_uninstall() {
+  [ $# -eq 0 ] || die "用法: nwx uninstall"
   if [ -L "$INSTALL_PATH" ]; then
     rm -f "$INSTALL_PATH" && echo "已删除软链接: ${INSTALL_PATH}（脚本源文件未动）"
   elif [ -e "$INSTALL_PATH" ]; then
@@ -1440,20 +1509,25 @@ case $cmd in
   sys-proxy)          cmd_proxy sys "$@" ;;
   term-proxy)         cmd_proxy term "$@" ;;
   iface|ifaces)       cmd_iface "$@" ;;
-  status|st)          cmd_status ;;
-  shell-init)         cmd_shell_init ;;
-  install)            cmd_install ;;
-  uninstall)          cmd_uninstall ;;
+  status|st)          cmd_status "$@" ;;
+  shell-init)         cmd_shell_init "$@" ;;
+  install)            cmd_install "$@" ;;
+  uninstall)          cmd_uninstall "$@" ;;
   help|-h|--help)
+    [ $# -le 1 ] || die "用法: nwx help [route|ss|sys-proxy|term-proxy|iface]"
     case ${1:-} in
+      "") help_main ;;
       route) help_route ;;
       ss)    help_ss ;;
       sys-proxy) help_sys ;;
       term-proxy) help_term ;;
       iface|ifaces) help_iface ;;
-      *)     help_main ;;
+      *) echo "未知帮助主题: $1" >&2; help_main >&2; exit 1 ;;
     esac ;;
-  version|-v|--version) echo "nwx $VERSION" ;;
+  version|-v|--version)
+    [ $# -eq 0 ] || die "用法: nwx version"
+    echo "nwx $VERSION"
+    ;;
   *) echo "未知命令: $cmd" >&2; help_main >&2; exit 1 ;;
 esac
 
