@@ -23,7 +23,6 @@ DEFAULT_INET_GW="172.20.10.1"     # route default 不带 -g 时使用的网关
 SS_BIN="/Users/sharp/nm/sdk/ss/ssrust/bin/sslocal"
 SS_CFG="/Users/sharp/nm/sdk/ss/ssrust/cfg.json"
 SS_PID_FILE="/Users/sharp/Documents/caches/ss/ssrust/ss_rust_client.pid"
-SS_LOG_FILE="/Users/sharp/Documents/caches/ss/ssrust/ss_rust_client.log"  # ss 日志文件路径
 AUTO_START_SS=1                   # 开启 sys/term 代理时，ss 客户端没运行就自动启动 (1/0)
 SS_STRICT=1                       # 自动启动失败时中止设置代理；改为 0 则仅警告
 
@@ -47,67 +46,19 @@ BYPASS_DOMAINS=(
 INSTALL_PATH="$HOME/.local/bin/nwx"   # install 在此创建指向本脚本的软链接
 # =========================================================
 
-SS_PROC_NAME="$(basename "$SS_BIN")"
-
-# 加载用户配置文件（如果存在），覆盖上面的默认值
-# 配置文件格式为 KEY=VALUE，每行一个，支持注释 # 开头
-NWX_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/nwx"
-NWX_CONFIG_FILE="$NWX_CONFIG_DIR/config"
-if [ -r "$NWX_CONFIG_FILE" ]; then
-  # 安全加载配置：只允许已知的配置变量被覆盖
-  _config_key="" _config_value=""
-  while IFS='=' read -r _config_key _config_value || [ -n "$_config_key" ]; do
-    # 去掉注释和前后空白
-    _config_key=${_config_key%%#*}
-    _config_key=${_config_key##[[:space:]]}
-    _config_key=${_config_key%%[[:space:]]}
-    [ -z "$_config_key" ] && continue
-    _config_value=${_config_value%%#*}
-    _config_value=${_config_value##[[:space:]]}
-    _config_value=${_config_value%%[[:space:]]}
-    # 去掉可能的引号
-    _config_value=${_config_value#\'}
-    _config_value=${_config_value%\'}
-    _config_value=${_config_value#\"}
-    _config_value=${_config_value%\"}
-    case $_config_key in
-      DEFAULT_INET_GW|SS_BIN|SS_CFG|SS_PID_FILE|SS_LOG_FILE|AUTO_START_SS|SS_STRICT|\
-      SOCKS_PROXY_HOST|SOCKS_PROXY_PORT|HTTP_PROXY_HOST|HTTP_PROXY_PORT|\
-      HTTPS_PROXY_HOST|HTTPS_PROXY_PORT|TERM_NO_PROXY|INSTALL_PATH)
-        eval "$_config_key=\$_config_value"
-        ;;
-      BYPASS_DOMAINS)
-        # 支持数组配置，逗号分隔
-        BYPASS_DOMAINS=( ${(s:,:)_config_value} )
-        ;;
-      *)
-        msg "警告: 忽略未知配置项: $_config_key"
-        ;;
-    esac
-  done <"$NWX_CONFIG_FILE"
-  unset _config_key _config_value
-fi
-
 # ======================== 通用函数 ========================
-# 彩色输出支持
-if [ -t 2 ]; then
-  C_RED=$'\033[31m'
-  C_GREEN=$'\033[32m'
-  C_YELLOW=$'\033[33m'
-  C_RESET=$'\033[0m'
-else
-  C_RED=""; C_GREEN=""; C_YELLOW=""; C_RESET=""
-fi
-ok() { echo "${C_GREEN}$*${C_RESET}" >&2; }
-warn() { echo "${C_YELLOW}警告: $*${C_RESET}" >&2; }
-die() { echo "${C_RED}错误: $*${C_RESET}" >&2; exit 1; }
+ok() { echo "$*" >&2; }
+warn() { echo "警告: $*" >&2; }
+die() { echo "错误: $*" >&2; exit 1; }
 msg() { echo "$@" >&2; }
+
+SS_PROC_NAME="$(basename "$SS_BIN")"
 
 need_root() {
   [ "$(id -u)" -eq 0 ] && return 0
-  # 保留 HOME 环境变量，避免 sudo 重置后指向 /var/root
   # ss 命令永远不会走到这里（ss 不需要 root），所以不会出现 root 拥有 PID 文件的问题
-  exec sudo -H -- "$SELF" "${ORIG_ARGS[@]}" || die "提权失败：sudo 不可用或被拒绝，请检查 sudo 配置"
+  command -v sudo >/dev/null 2>&1 || die "提权失败：找不到 sudo，请检查是否安装"
+  exec sudo -- "$SELF" "${ORIG_ARGS[@]}"
 }
 
 valid_ip() {
@@ -145,7 +96,8 @@ valid_host() {
   local host=$1 part
   if [[ $host != *:* ]]; then
     if [[ $host =~ ^[0-9.]+$ ]]; then valid_ip "$host"; return; fi
-    [[ $host =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*([.][A-Za-z0-9_][A-Za-z0-9_-]*)*$ ]] || return 1
+    # 主机名按 RFC 1123：字母/数字/连字符，且每段不能以连字符开头或结尾（不允许下划线）
+    [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9-]*([.][A-Za-z0-9][A-Za-z0-9-]*)*$ ]] || return 1
     (( ${#host} <= 253 )) || return 1
     local -a labels=( ${(s:.:)host} )
     for part in "${labels[@]}"; do
@@ -306,85 +258,61 @@ nwx_get_service_order() {
   printf '%s\n' "$NWX_SERVICE_ORDER_CACHE"
 }
 
-# 同时返回服务名和设备名，一次查询完成两个转换
-iface_resolve() {
-  local name=$1 output service dev
-  if ifconfig "$name" >/dev/null 2>&1; then
-    # 已经是设备名，查找对应的服务名
-    output=$(nwx_get_service_order) || return 1
-    service=$(printf '%s\n' "$output" | awk -v dev="$name" '
-      /^\([0-9]+\) / {
-        svc=$0
-        sub(/^\([0-9]+\) /, "", svc)
-        sub(/^\*/, "", svc)
-        next
-      }
-      /^\(Hardware Port: / {
-        d=$0
-        sub(/^.*Device: /, "", d)
-        sub(/\).*$/, "", d)
-        if (d == dev) { print svc; exit }
-      }')
-    echo "$name"
-    echo "$service"
-    return 0
-  fi
-  output=$(nwx_get_service_order) || return 1
-  # 先按服务名匹配，同时拿到设备名
-  service=$(printf '%s\n' "$output" | awk -v wanted="$name" '
+# 把 listnetworkserviceorder 的原始输出（stdin）解析成每行 "服务名<TAB>设备名"。
+# 这是服务名/设备名互转的统一实现，避免在多个函数里重复同一段 awk。
+service_order_pairs() {
+  awk '
     /^\([0-9]+\) / {
       svc=$0
       sub(/^\([0-9]+\) /, "", svc)
       sub(/^\*/, "", svc)
-      if (svc == wanted) { found_svc=1; next }
       next
     }
-    found_svc && /^\(Hardware Port: / {
+    /^\(Hardware Port: / {
       d=$0
       sub(/^.*Device: /, "", d)
       sub(/\).*$/, "", d)
-      print svc
-      print d
-      exit
-    }')
-  if [ -n "$service" ]; then
-    echo "${service#*$'\n'}"
-    echo "${service%%$'\n'*}"
-    return 0
-  fi
-  # 再按硬件端口名匹配（listallhardwareports）
-  dev=$(networksetup -listallhardwareports 2>/dev/null | awk -v rp="$name" '
+      if (svc != "") print svc "\t" d
+    }'
+}
+
+# 从 service_order_pairs 输出（stdin）按设备名取服务名
+svc_of_device() { awk -F'\t' -v d="$1" '$2==d{print $1; exit}'; }
+# 从 service_order_pairs 输出（stdin）按服务名取设备名
+dev_of_service() { awk -F'\t' -v s="$1" '$1==s{print $2; exit}'; }
+
+# 把硬件端口名解析成设备名（如 "Thunderbolt Bridge"）
+device_of_hardware_port() {
+  networksetup -listallhardwareports 2>/dev/null | awk -v rp="$1" '
     $0 == "Hardware Port: " rp { found=1; next }
     found && /^Device: / { print $2; exit }
-    /^Hardware Port: / { found=0 }
-  ')
-  if [ -n "$dev" ]; then
-    # 反向查找服务名
-    service=$(printf '%s\n' "$output" | awk -v dev="$dev" '
-      /^\([0-9]+\) / {
-        svc=$0
-        sub(/^\([0-9]+\) /, "", svc)
-        sub(/^\*/, "", svc)
-        next
-      }
-      /^\(Hardware Port: / {
-        d=$0
-        sub(/^.*Device: /, "", d)
-        sub(/\).*$/, "", d)
-        if (d == dev) { print svc; exit }
-      }')
-    echo "$dev"
-    echo "$service"
-    return 0
+    /^Hardware Port: / { found=0 }'
+}
+
+# 把网卡标识解析成 "设备名\n服务名"（两行，服务名可能为空）。
+# 支持设备名、网络服务名和硬件端口名三种写法。
+iface_resolve() {
+  local name=$1 output pairs dev svc
+  output=$(nwx_get_service_order) || return 1
+  pairs=$(printf '%s\n' "$output" | service_order_pairs)
+  if ifconfig "$name" >/dev/null 2>&1; then
+    dev=$name                                 # 直接是设备名
+  else
+    dev=$(printf '%s\n' "$pairs" | dev_of_service "$name")   # 是网络服务名
+    [ -n "$dev" ] || dev=$(device_of_hardware_port "$name")  # 是硬件端口名
+    [ -n "$dev" ] || return 1
   fi
-  return 1
+  svc=$(printf '%s\n' "$pairs" | svc_of_device "$dev")
+  print -r -- "$dev"
+  print -r -- "$svc"
+  return 0
 }
 
 # 把网卡标识解析成 ifconfig 的设备名（如 en0），供 route -ifscope 使用：
 # route -ifscope 认的是设备名，不是 networksetup 的网络服务名，这里做一层转换，
 # 允许直接传设备名，或传 networksetup 的网络服务名（如 "iPhone USB"）
 iface_device() {
-  local name=$1 resolved dev svc
+  local name=$1 resolved dev
   resolved=$(iface_resolve "$name") || die "找不到网卡 \"$name\" 对应的系统设备名；用 nwx iface 查看网络服务名，或用 ifconfig 查看的设备名（如 en0）"
   dev=${resolved%%$'\n'*}
   echo "$dev"
@@ -392,43 +320,21 @@ iface_device() {
 
 # 把网卡标识解析成 networksetup 网络服务名
 iface_service_name() {
-  local name=$1 resolved dev svc
-  # 先尝试直接匹配服务名
+  local name=$1 resolved pairs svc dev
   resolved=$(nwx_get_service_order 2>/dev/null) || return 1
-  svc=$(printf '%s\n' "$resolved" | awk -v wanted="$name" '
-    /^\([0-9]+\) / {
-      service=$0
-      sub(/^\([0-9]+\) /, "", service)
-      sub(/^\*/, "", service)
-      if (service == wanted) { print service; exit }
-      next
-    }
-    /^\(Hardware Port: / {
-      device=$0
-      sub(/^.*Device: /, "", device)
-      sub(/\).*$/, "", device)
-      if (device == wanted) { print service; exit }
-    }')
-  if [ -n "$svc" ]; then echo "$svc"; return 0; fi
-  # 如果是设备名，查找对应的服务名
-  if ifconfig "$name" >/dev/null 2>&1; then
-    svc=$(printf '%s\n' "$resolved" | awk -v dev="$name" '
-      /^\([0-9]+\) / {
-        service=$0
-        sub(/^\([0-9]+\) /, "", service)
-        sub(/^\*/, "", service)
-        next
-      }
-      /^\(Hardware Port: / {
-        d=$0
-        sub(/^.*Device: /, "", d)
-        sub(/\).*$/, "", d)
-        if (d == dev) { print service; exit }
-      }')
-    [ -n "$svc" ] && echo "$svc"
-    return 0
-  fi
-  return 1
+  pairs=$(printf '%s\n' "$resolved" | service_order_pairs)
+  # 直接是网络服务名？
+  svc=$(printf '%s\n' "$pairs" | awk -F'\t' -v w="$name" '$1==w{print $1; exit}')
+  [ -n "$svc" ] && { print -r -- "$svc"; return 0; }
+  # 是设备名？
+  svc=$(printf '%s\n' "$pairs" | svc_of_device "$name")
+  [ -n "$svc" ] && { print -r -- "$svc"; return 0; }
+  # 是硬件端口名？先转设备名，再取服务名
+  dev=$(device_of_hardware_port "$name")
+  [ -n "$dev" ] || return 1
+  svc=$(printf '%s\n' "$pairs" | svc_of_device "$dev")
+  [ -n "$svc" ] && print -r -- "$svc"
+  return 0
 }
 
 do_route_add() {
@@ -522,7 +428,7 @@ route_cmd_delete() {
 route_cmd_list() {
   local output
   [ $# -le 1 ] || die "用法: nwx route list [关键字]"
-  output=$(netstat -rn -f inet) || { msg "无法读取 IPv4 路由表"; return 1; }
+  output=$(LC_ALL=C netstat -rn -f inet) || { msg "无法读取 IPv4 路由表"; return 1; }
   if [ $# -eq 0 ]; then
     print -r -- "$output"
     return
@@ -535,7 +441,7 @@ route_cmd_check() {
   local output
   [ $# -eq 1 ] || die "用法: nwx route check <IP>"
   valid_ip "$1" || die "请提供合法 IP，例如: nwx route check 10.104.1.1"
-  output=$(route -n get "$1") || return $?
+  output=$(LC_ALL=C route -n get "$1") || return $?
   printf '%s\n' "$output" | grep -E "route to|gateway|interface"
 }
 
@@ -602,7 +508,7 @@ route_cmd_apply() {
       nets+=("$canonical")
       gateways+=("$gw")
     fi
-  done <"$f" || die "无法读取路由文件: $f"
+  done <"$f"   # 文件的普通/可读性已在上面校验，这里不再用循环退出码判断读入错误
   [ "$bad" -eq 0 ] || die "路由文件 ${f} 有 ${bad} 行格式不正确，未做任何修改（每行格式: <网段> <网关>）"
   [ "${#nets[@]}" -gt 0 ] || die "路由文件 ${f} 没有可应用的路由"
 
@@ -639,7 +545,7 @@ ss_owned() {
   info=$(ps -ww -p "$pid" -o uid=,ucomm=,command= 2>/dev/null) || return 1
   read -r owner name args <<<"$info"
   [[ $owner == "$EUID" && $name == "$SS_PROC_NAME" ]] || return 1
-  # 检查必须包含正确的配置文件和 PID 文件参数，不要求位置完全一致，忽略其他参数（如 --log）
+  # 检查必须包含正确的配置文件和 PID 文件参数，不要求位置完全一致，忽略其他额外参数
   [[ $args == *" -c $SS_CFG"* || $args == *" -c$SS_CFG"* || $args == "$SS_BIN -c"* ]] || return 1
   [[ $args == *" --daemonize-pid $SS_PID_FILE"* ]]
 }
@@ -761,7 +667,8 @@ ss_cmd_status() {
   local pid ports rc
   if pid=$(ss_find readonly); then
     ports=$(ss_ports "$pid")
-    ok "rust ss client 运行中 [$pid] ✅"
+    # status 是只读报告，正常输出统一走 stdout；错误信息才走 stderr
+    echo "rust ss client 运行中 [$pid] ✅"
     [ -n "$ports" ] && echo "  监听: $ports"
     return 0
   else
@@ -790,10 +697,9 @@ ss_cmd_start() {
   fi
 
   rm -f "$SS_PID_FILE" || die "无法移除失效的 PID 文件"
-  mkdir -p "$(dirname "$SS_LOG_FILE")" 2>/dev/null || true
   local ss_err
-  # daemonize 模式下 sslocal 会自动将日志输出到 log 配置，这里额外将启动错误重定向
-  ss_err=$("$SS_BIN" -c "$SS_CFG" --daemonize-pid "$SS_PID_FILE" --log "$SS_LOG_FILE" 2>&1) || die "$SS_PROC_NAME 启动失败: $ss_err"
+  # 日志由 sslocal 自身的配置(按日期命名)决定，nwx 不再额外指定或创建日志文件
+  ss_err=$("$SS_BIN" -c "$SS_CFG" --daemonize-pid "$SS_PID_FILE" 2>&1) || die "$SS_PROC_NAME 启动失败: $ss_err"
 
   # 守护进程写 pid 文件有延迟，最多等 3 秒
   pid=""; i=0
@@ -818,10 +724,11 @@ ss_cmd_start() {
     fi
   fi
 
+  # start 是“改写状态”的命令，确认信息统一走 stderr，stdout 保持干净
   ok "rust ss client 启动成功 [$pid] ✅"
   if (( have_lsof )); then
     ports=$(ss_ports "$pid")
-    [ -n "$ports" ] && echo "  监听: $ports"
+    [ -n "$ports" ] && echo "  监听: $ports" >&2
   fi
   return 0
 }
@@ -831,13 +738,13 @@ ss_cmd_stop() {
   if pid=$(ss_find); then
     :
   elif (( $? == 1 )); then
-    echo "rust ss client 未启动 ❌"
+    msg "rust ss client 未启动 ❌"
     return 0
   else
     msg "无法确定当前 ss 实例"; return 1
   fi
   if ! kill_gracefully "$pid"; then
-    echo "${C_RED}rust ss client 未能停止 [$pid] ❌${C_RESET}" >&2
+    echo "rust ss client 未能停止 [$pid] ❌" >&2
     return 1
   fi
   rm -f "$SS_PID_FILE" || return 1
@@ -845,17 +752,6 @@ ss_cmd_stop() {
 }
 
 ss_cmd_restart() { ss_cmd_stop || return $?; ss_cmd_start; }
-
-ss_cmd_logs() {
-  local lines=${1:-50}
-  [[ $lines =~ ^[1-9][0-9]*$ ]] || die "行数必须是正整数"
-  if [ ! -f "$SS_LOG_FILE" ]; then
-    echo "日志文件不存在: $SS_LOG_FILE"
-    return 1
-  fi
-  echo "=== 最近 $lines 行 ss 日志 ($SS_LOG_FILE) ==="
-  tail -n "$lines" "$SS_LOG_FILE"
-}
 
 # 只为本地代理自动启动，显式指定远端主机时跳过。
 ensure_ss_running() {
@@ -882,9 +778,6 @@ cmd_ss() {
     status)
       [ $# -eq 0 ] || die "用法: nwx ss status"
       ss_cmd_status
-      ;;
-    logs|log)
-      ss_cmd_logs "$@"
       ;;
     help|-h|--help)
       [ $# -eq 0 ] || die "用法: nwx ss help"
@@ -983,12 +876,6 @@ gui_field() {
   printf '%s\n' "$output" | awk -F': ' -v k="$3" '$1==k{print $2; exit}'
 }
 
-gui_is_on() {
-  local enabled
-  enabled=$(gui_field "$1" "$2" Enabled) || return 2
-  [ "$enabled" = "Yes" ]
-}
-
 gui_set_one() {
   local kind=$1 svc=$2 host=$3 port=$4
   local info en server cur_port
@@ -1000,13 +887,13 @@ gui_set_one() {
   info=$(printf '%s\n' "$info" | awk -F': ' '$1=="Enabled"{e=$2} $1=="Server"{s=$2} $1=="Port"{p=$2} END{print e "|" s "|" p}')
   IFS='|' read -r en server cur_port <<<"$info"
   if [ "$en" = "Yes" ] && [ "$server" = "$host" ] && [ "$cur_port" = "$port" ]; then
-    echo "网卡 [$svc] 的 $kind 系统代理已是 [$host:$port] ✅"
+    msg "网卡 [$svc] 的 $kind 系统代理已是 [$host:$port] ✅"
     return 0
   fi
   if networksetup "$G_SET" "$svc" "$host" "$port" off; then
     ok "已设置网卡 [$svc] 的 $kind 系统代理 [$host:$port] ✅"
   else
-    echo "${C_RED}设置 $kind 系统代理失败 ❌${C_RESET}" >&2; return 1
+    echo "设置 $kind 系统代理失败 ❌" >&2; return 1
   fi
 }
 
@@ -1018,7 +905,7 @@ gui_unset_one() {
     return 1
   }
   if [ "$enabled" != Yes ]; then
-    echo "  [$svc] 系统代理 [$kind] 未设置，无需关闭"
+    msg "  [$svc] 系统代理 [$kind] 未设置，无需关闭"
     return 0
   fi
   # Preserve the user's configured server and port. Setting Empty first can
@@ -1030,7 +917,7 @@ gui_unset_one() {
     ok "  [$svc] 系统代理 [$kind] 已取消 ✅"
     return 0
   else
-    echo "${C_RED}  [$svc] 系统代理 [$kind] 取消失败 ❌${C_RESET}" >&2
+    echo "  [$svc] 系统代理 [$kind] 取消失败 ❌" >&2
     return 1
   fi
 }
@@ -1038,7 +925,7 @@ gui_unset_one() {
 # 单张网卡的关闭情况简要报告：逐个代理类型关闭（保留绕过域名）
 gui_off_brief() {
   local svc=$1 note=$2 k rc=0
-  echo "[$svc]$note"
+  msg "[$svc]$note"
   for k in ${(z)$(kinds_of "$P_KIND")}; do gui_unset_one "$k" "$svc" || rc=1; done
   # Bypass domains are shared service configuration and may belong to PAC or
   # other proxy settings. Keep them when turning nwx proxies off.
@@ -1088,7 +975,7 @@ sys_cmd_on() {
     if networksetup -setproxybypassdomains "$P_IFACE" "${merged_bypass[@]}"; then
       ok "已设置绕过域名 (${#merged_bypass[@]} 条) ✅"
     else
-      msg "${C_RED}设置网卡 [$P_IFACE] 的绕过域名失败 ❌${C_RESET}"
+      msg "设置网卡 [$P_IFACE] 的绕过域名失败 ❌"
       rc=1
     fi
   elif [ "$rc" -eq 1 ]; then
@@ -1271,7 +1158,7 @@ cmd_iface() {
         [ "$item" = "$service" ] || ordered+=("$item")
       done
       if [ "${services[1]:-}" = "$service" ]; then
-        echo "网络服务 [$service] 已在第一位，无需调整"
+        msg "网络服务 [$service] 已在第一位，无需调整"
       else
         need_root
         if networksetup -ordernetworkservices "${ordered[@]}"; then
@@ -1291,7 +1178,7 @@ cmd_iface() {
       command -v scutil >/dev/null 2>&1 || die "找不到 scutil，无法修改网络接口选项"
       output=$(scutil --disable-until-needed "$device" 2>&1) || die "$output"
       if [[ $output == *" is on" ]]; then
-        echo "[$service] 的“需要时才启用”选项已开启，无需调整"
+        msg "[$service] 的“需要时才启用”选项已开启，无需调整"
       elif [[ $output == *" is off" ]]; then
         need_root
         output=$(scutil --disable-until-needed "$device" on 2>&1) || die "$output"
@@ -1314,7 +1201,7 @@ cmd_iface() {
         output=$(scutil --disable-until-needed "$device" off 2>&1) || die "$output"
         ok "已关闭 [$service] 的“需要时才启用”选项"
       elif [[ $output == *" is off" ]]; then
-        echo "[$service] 的“需要时才启用”选项已关闭，无需调整"
+        msg "[$service] 的“需要时才启用”选项已关闭，无需调整"
       else
         die "无法确认 [$service] 的选项状态: $output"
       fi
@@ -1367,7 +1254,7 @@ term_cmd_on() {
     done
   done
   # 合并 no_proxy：如果用户已有设置，将本地网段追加到末尾（去重）
-  local existing_np existing_no_proxy
+  local existing_np
   existing_np="${no_proxy:-${NO_PROXY:-}}"
   if [ -n "$existing_np" ]; then
     # 检查是否已经包含所有必要的本地地址
@@ -1525,7 +1412,7 @@ cmd_status() {
   done
   echo
   echo "== IPv4 默认路由 =="
-  if route_out=$(netstat -rn -f inet); then
+  if route_out=$(LC_ALL=C netstat -rn -f inet); then
     printf '%s\n' "$route_out" | awk '/^Destination/ || $1=="default"' || { msg "无法解析 IPv4 默认路由 ❌"; rc=1; }
   else
     msg "无法读取 IPv4 路由表 ❌"
@@ -1560,9 +1447,10 @@ cmd_install() {
   [ -x "$real" ] || chmod +x "$real" || die "无法给 ${real} 添加执行权限"
   mkdir -p "$dir" || die "无法创建目录: ${dir}"
 
+  # install 属于“改写状态”的命令，确认与提示统一走 stderr，stdout 保持干净
   if [ -L "$target" ]; then
     if [ "$(resolve_path "$target")" = "$real" ]; then
-      echo "已安装，无需重复执行: ${target} -> ${real}"
+      msg "已安装，无需重复执行: ${target} -> ${real}"
     else
       ln -sfn "$real" "$target" || die "创建软链接失败"
       ok "已更新软链接: ${target} -> ${real}"
@@ -1579,21 +1467,21 @@ cmd_install() {
     *":${dir}:"*) ;;
     *)
       rcname="$HOME/.zshrc"
-      echo
-      echo "注意: ${dir} 不在 PATH 中，请在 ${rcname} 加入下面一行，然后重新打开终端:"
-      echo "    export PATH=\"${dir}:\$PATH\""
+      msg
+      msg "注意: ${dir} 不在 PATH 中，请在 ${rcname} 加入下面一行，然后重新打开终端:"
+      msg "    export PATH=\"${dir}:\$PATH\""
       ;;
   esac
 
   # 旧版是复制安装到 /usr/local/bin，不会随脚本更新，还可能遮住新的软链接
   if [ "/usr/local/bin/nwx" != "$target" ] && [ -e /usr/local/bin/nwx ]; then
-    echo
-    echo "发现旧版安装 /usr/local/bin/nwx（复制版），建议删除，避免遮住新的软链接:"
-    echo "    sudo rm /usr/local/bin/nwx"
+    msg
+    msg "发现旧版安装 /usr/local/bin/nwx（复制版），建议删除，避免遮住新的软链接:"
+    msg "    sudo rm /usr/local/bin/nwx"
   fi
 
-  echo
-  echo "使用终端代理 (nwx term-proxy on/off) 还需要启用 shell 集成，见: nwx help term-proxy"
+  msg
+  msg "使用终端代理 (nwx term-proxy on/off) 还需要启用 shell 集成，见: nwx help term-proxy"
 }
 
 cmd_uninstall() {
@@ -1603,7 +1491,7 @@ cmd_uninstall() {
   elif [ -e "$INSTALL_PATH" ]; then
     die "${INSTALL_PATH} 不是软链接，未删除"
   else
-    echo "未安装: ${INSTALL_PATH}"
+    msg "未安装: ${INSTALL_PATH}"
   fi
 }
 
@@ -1616,7 +1504,7 @@ nwx $VERSION - 网络工具统一入口
 
 命令:
   route <子命令>     静态路由管理（add / delete / list / check / default / apply）
-  ss <子命令>        Shadowsocks(rust) 客户端（start / stop / restart / status / logs）
+  ss <子命令>        Shadowsocks(rust) 客户端（start / stop / restart / status）
   sys-proxy          系统代理（on / off / status）
   term-proxy         终端环境变量代理（on / off / status），开关需 shell 集成
   iface [子命令]     列出或调整网络服务（网卡）
@@ -1633,10 +1521,6 @@ nwx $VERSION - 网络工具统一入口
   nwx sys-proxy http off     # 只关 http
   nwx term-proxy socks on    # 当前终端设置 ALL_PROXY / all_proxy
   nwx status
-
-配置文件: $NWX_CONFIG_FILE
-  可在配置文件中覆盖默认路径、端口等设置，无需修改脚本本身。
-  支持的配置项见脚本顶部的默认配置说明，格式为 KEY=VALUE，# 开头为注释。
 EOF
 }
 
@@ -1678,13 +1562,11 @@ help_ss() {
   stop      停止客户端（先 TERM，3 秒后仍未退出再 KILL）
   restart   重启
   status    查看运行状态和监听端口
-  logs [N]  查看最近 N 行日志（默认 50 行）
 
 可执行文件: $SS_BIN
 配置文件:   $SS_CFG
 PID 文件:   $SS_PID_FILE
-日志文件:   $SS_LOG_FILE
-以上路径在脚本顶部的默认配置中修改，也可在 $NWX_CONFIG_FILE 中覆盖。ss 命令无需 sudo。
+以上路径在脚本顶部的默认配置中修改。ss 命令无需 sudo。
 EOF
 }
 
