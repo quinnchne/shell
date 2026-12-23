@@ -190,6 +190,10 @@ is_local_proxy_host() {
 }
 
 # macOS route 写入失败也可能返回 0。先检查诊断，再核对实际路由表。
+# route_verify 依赖 netstat -rnW 的 Flags 列里的 I 标志来区分全局路由和
+# 限定接口的路由，这是 BSD/macOS 的经验性推断，不同 macOS 版本（尤其是和
+# VPN/包过滤扩展共存时）不一定稳定。如遇到“明明成功却报校验失败”，可以用
+# NWX_SKIP_ROUTE_VERIFY=1 跳过这一步校验，只信任 route 命令自身的返回码。
 route_output_failed() {
   local out=$1
   [[ $out == *"writing to routing socket"* ||
@@ -218,6 +222,9 @@ route_run() {
 # 并用 I 标记区分全局路由和限定接口的路由。删除时要求该条目确实消失。
 route_verify() {
   local net=$1 gw=$2 dev=$3 table
+  # 逃生舱口：部分 macOS 版本的 netstat Flags 列是否稳定带 I 没有保证，
+  # 一旦误判导致 add/delete 的校验步骤出现误报，可设 NWX_SKIP_ROUTE_VERIFY=1 跳过校验。
+  [ "${NWX_SKIP_ROUTE_VERIFY:-0}" = 1 ] && return 0
   table=$(LC_ALL=C netstat -rnW -f inet) || return 1
   awk -v net="$net" -v gw="$gw" -v dev="$dev" '
     $1=="Destination" && $2=="Gateway" && $3=="Flags" && $4=="Netif" { header=1; next }
@@ -337,10 +344,17 @@ iface_service_name() {
   return 0
 }
 
+# skip_validate=1 时跳过 valid_cidr/normalize_net：供 route_cmd_apply 使用，
+# 它在解析文件时已经做过一次校验和归一化，避免对同一行数据再校验一遍。
 do_route_add() {
-  local net gw dev=${3:-} out action=添加
-  valid_cidr "$1" || { echo "网段格式不正确: $1" >&2; return 1; }
-  net=$(normalize_net "$1"); gw=$2
+  local net gw dev=${3:-} skip_validate=${4:-0} out action=添加
+  if [ "$skip_validate" = 1 ]; then
+    net=$1
+  else
+    valid_cidr "$1" || { echo "网段格式不正确: $1" >&2; return 1; }
+    net=$(normalize_net "$1")
+  fi
+  gw=$2
   # 保持参数数组非空，兼容 set -u 下的数组展开。
   local -a args=(-net "$net" "$gw")
   [ -n "$dev" ] && args+=(-ifscope "$dev")
@@ -515,7 +529,7 @@ route_cmd_apply() {
   need_root
   local i
   for (( i=1; i <= ${#nets[@]}; i++ )); do
-    do_route_add "${nets[i]}" "${gateways[i]}" || rc=1
+    do_route_add "${nets[i]}" "${gateways[i]}" "" 1 || rc=1
   done
   return $rc
 }
@@ -545,9 +559,9 @@ ss_owned() {
   info=$(ps -ww -p "$pid" -o uid=,ucomm=,command= 2>/dev/null) || return 1
   read -r owner name args <<<"$info"
   [[ $owner == "$EUID" && $name == "$SS_PROC_NAME" ]] || return 1
-  # 检查必须包含正确的配置文件和 PID 文件参数，不要求位置完全一致，忽略其他额外参数
-  [[ $args == *" -c $SS_CFG"* || $args == *" -c$SS_CFG"* || $args == "$SS_BIN -c"* ]] || return 1
-  [[ $args == *" --daemonize-pid $SS_PID_FILE"* ]]
+  # ps joins argv into one string. Quoted variable expansions keep path metacharacters literal.
+  [[ $args == *" -c $SS_CFG "* || $args == *" -c$SS_CFG "* || $args == "$SS_BIN -c "* ]] || return 1
+  [[ $args == *" --daemonize-pid $SS_PID_FILE" ]]
 }
 
 ss_pid() {
@@ -624,7 +638,7 @@ ss_local_protos() {
 ss_ports() {
   local map
   map=$(ss_local_protos | tr '\n' ';')
-  lsof -nP -a -p "$1" -iTCP -sTCP:LISTEN 2>/dev/null \
+  lsof -nP -Fpn -a -p "$1" -iTCP -sTCP:LISTEN 2>/dev/null \
     | awk -v map="$map" '
         BEGIN {
           n = split(map, rows, ";")
@@ -633,8 +647,8 @@ ss_ports() {
             full[f[1]] = f[2]; p = f[1]; sub(/.*:/, "", p); byport[p] = f[2]
           }
         }
-        NR > 1 {
-          a = $9; p = a; sub(/.*:/, "", p)
+        /^n/ {
+          a = substr($0, 2); p = a; sub(/.*:/, "", p); sub(/[^0-9].*$/, "", p)
           t = (a in full) ? full[a] : ((p in byport) ? byport[p] : "")
           print (t == "" ? a : a " (" t ")")
         }' \
@@ -654,11 +668,12 @@ kill_gracefully() {
       kill -0 "$pid" 2>/dev/null || return 0
       return 1
     fi
+    # TERM/KILL 两阶段都等待满 ticks（3 秒），与帮助文档描述的等待时长保持一致，
+    # 避免 KILL 阶段实际只等 1 秒就被判定为失败。
     for (( i=0; i<ticks; i++ )); do
       kill -0 "$pid" 2>/dev/null || return 0
       sleep 0.1
     done
-    ticks=10
   done
   return 1
 }
@@ -897,6 +912,16 @@ gui_set_one() {
   fi
 }
 
+gui_restore_one() {
+  local kind=$1 svc=$2 enabled=$3 host=$4 port=$5
+  gui_flags "$kind"
+  if [ "$enabled" = Yes ]; then
+    networksetup "$G_SET" "$svc" "$host" "$port" on
+  else
+    networksetup "$G_SET" "$svc" "$host" "$port" off
+  fi
+}
+
 gui_unset_one() {
   local kind=$1 svc=$2 ok=0 enabled
   gui_flags "$kind"
@@ -933,7 +958,7 @@ gui_off_brief() {
 }
 
 sys_cmd_on() {
-  local k host port rc=0 set_ok=1
+  local k host port rc=0 set_ok=1 info enabled server current_port i
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_sys; exit 0; }
   require_macos
@@ -945,16 +970,30 @@ sys_cmd_on() {
   ensure_ss_running || return $?
   # 先验证所有代理参数合法，再开始设置，避免部分失败
   local -a set_hosts=() set_ports=() set_kinds=()
+  local -a old_enabled=() old_servers=() old_ports=()
   for k in ${(z)$(kinds_of "$P_KIND")}; do
     host=${P_HOST:-$(kind_host "$k")}; port=${P_PORT:-$(kind_port "$k")}
     valid_host "$host" || die "主机格式不正确: $host"
     valid_port "$port" || die "端口格式不正确: $port"
+    gui_flags "$k"
+    info=$(networksetup "$G_GET" "$P_IFACE" 2>/dev/null) || die "读取 $k 系统代理状态失败 [$P_IFACE]，未修改任何代理"
+    info=$(printf '%s\n' "$info" | awk -F': ' '$1=="Enabled"{e=$2} $1=="Server"{s=$2} $1=="Port"{p=$2} END{print e "|" s "|" p}')
+    IFS='|' read -r enabled server current_port <<<"$info"
+    [ -n "$enabled" ] && [ -n "$server" ] && [ -n "$current_port" ] || die "无法解析 $k 系统代理状态 [$P_IFACE]，未修改任何代理"
     set_kinds+=("$k"); set_hosts+=("$host"); set_ports+=("$port")
+    old_enabled+=("$enabled"); old_servers+=("$server"); old_ports+=("$current_port")
   done
   # 逐个设置代理
   for ((i=1; i<=${#set_kinds[@]}; i++)); do
     gui_set_one "${set_kinds[i]}" "$P_IFACE" "${set_hosts[i]}" "${set_ports[i]}" || { rc=1; set_ok=0; }
   done
+  if [ "$set_ok" -eq 0 ]; then
+    for ((i=1; i<=${#set_kinds[@]}; i++)); do
+      gui_restore_one "${set_kinds[i]}" "$P_IFACE" "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}" || msg "回滚 ${set_kinds[i]} 系统代理失败 [$P_IFACE]"
+    done
+    msg "系统代理设置失败，已尝试恢复操作前状态 ❌"
+    return 1
+  fi
   # 所有代理都设置成功后再更新绕过域名
   if [ "$set_ok" -eq 1 ]; then
     local -a merged_bypass=()
@@ -962,21 +1001,37 @@ sys_cmd_on() {
     # 读取失败时绝不能继续写默认列表，否则可能覆盖用户已有的绕过域名。
     if ! existing_out=$(LC_ALL=C networksetup -getproxybypassdomains "$P_IFACE" 2>/dev/null); then
       msg "读取网卡 [$P_IFACE] 的现有绕过域名失败，未修改绕过域名 ❌"
+      for ((i=1; i<=${#set_kinds[@]}; i++)); do
+        gui_restore_one "${set_kinds[i]}" "$P_IFACE" "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}" || msg "回滚 ${set_kinds[i]} 系统代理失败 [$P_IFACE]"
+      done
       return 1
     fi
+    # 用小写键做去重判断（大小写不敏感），但保留原始大小写写回列表，
+    # 避免 *.Local 和 *.local 这类只有大小写不同的域名被当成两条不同记录各自保留。
+    local -A seen_bypass=()
+    local dl
     while IFS= read -r d; do
       [ -n "$d" ] || continue
       [[ $d == *"aren't any"* ]] && continue
-      (( ${merged_bypass[(Ie)$d]} )) || merged_bypass+=("$d")
+      dl=${d:l}
+      [[ -n ${seen_bypass[$dl]:-} ]] && continue
+      seen_bypass[$dl]=1
+      merged_bypass+=("$d")
     done <<<"$existing_out"
     for d in "${BYPASS_DOMAINS[@]}"; do
-      (( ${merged_bypass[(Ie)$d]} )) || merged_bypass+=("$d")
+      dl=${d:l}
+      [[ -n ${seen_bypass[$dl]:-} ]] && continue
+      seen_bypass[$dl]=1
+      merged_bypass+=("$d")
     done
     if networksetup -setproxybypassdomains "$P_IFACE" "${merged_bypass[@]}"; then
       ok "已设置绕过域名 (${#merged_bypass[@]} 条) ✅"
     else
       msg "设置网卡 [$P_IFACE] 的绕过域名失败 ❌"
       rc=1
+      for ((i=1; i<=${#set_kinds[@]}; i++)); do
+        gui_restore_one "${set_kinds[i]}" "$P_IFACE" "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}" || msg "回滚 ${set_kinds[i]} 系统代理失败 [$P_IFACE]"
+      done
     fi
   elif [ "$rc" -eq 1 ]; then
     msg "部分代理设置失败，未修改绕过域名 ❌"
@@ -1010,10 +1065,14 @@ sys_cmd_off() {
 
 # 列出所有网络服务（去掉首行说明）；被禁用的服务名称前带 *。
 # 不用 networksetup | sed 直接掩盖底层错误。
+typeset -g NWX_ALL_SERVICES_CACHE=""
 gui_list_services() {
-  local output
-  output=$(networksetup -listallnetworkservices 2>/dev/null) || return 1
-  printf '%s\n' "$output" | sed '1d'
+  if [ -z "$NWX_ALL_SERVICES_CACHE" ]; then
+    local output
+    output=$(networksetup -listallnetworkservices 2>/dev/null) || return 1
+    NWX_ALL_SERVICES_CACHE=$(printf '%s\n' "$output" | sed '1d')
+  fi
+  printf '%s\n' "$NWX_ALL_SERVICES_CACHE"
 }
 
 # 从已读取的列表确定默认网卡：第一张未禁用的网卡；全部禁用时回退到第一项。
@@ -1237,7 +1296,7 @@ EOF
 }
 
 term_cmd_on() {
-  local k v host port url_host_value
+  local k v host port url_host_value existing_np merged
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_term >&2; exit 0; }
   [ "$P_IFACE_GIVEN" = 0 ] || die "term 不支持 -i"
@@ -1253,9 +1312,16 @@ term_cmd_on() {
       ok "终端代理 [$v = $T_SCHEME://$url_host_value:$port] 已设置 ✅"
     done
   done
-  # 合并 no_proxy：如果用户已有设置，将本地网段追加到末尾（去重）
-  local existing_np
+  # 合并 no_proxy：如果用户已有设置，将本地网段追加到末尾（去重）。
+  # Keep independent snapshots so off can restore unset, empty, and distinct values.
   existing_np="${no_proxy:-${NO_PROXY:-}}"
+  if [ "$(env_value __NWX_NO_PROXY_ACTIVE)" != 1 ]; then
+    printf 'export __NWX_NO_PROXY_LOWER_SET=%q\n' "${no_proxy+x}"
+    printf 'export __NWX_NO_PROXY_LOWER=%q\n' "${no_proxy-}"
+    printf 'export __NWX_NO_PROXY_UPPER_SET=%q\n' "${NO_PROXY+x}"
+    printf 'export __NWX_NO_PROXY_UPPER=%q\n' "${NO_PROXY-}"
+    printf 'export __NWX_NO_PROXY_ACTIVE=1\n'
+  fi
   if [ -n "$existing_np" ]; then
     # 检查是否已经包含所有必要的本地地址
     local need_append=0
@@ -1265,25 +1331,24 @@ term_cmd_on() {
       (( ${existing_parts[(Ie)$required_part]} )) || { need_append=1; break; }
     done
     if (( need_append )); then
-      # 追加缺少的网段
-      local merged="$existing_np"
+      merged="$existing_np"
       for required_part in ${(s:,:)TERM_NO_PROXY}; do
         (( ${existing_parts[(Ie)$required_part]} )) || merged+=",$required_part"
       done
-      printf "export no_proxy='%s'\n" "$merged"
-      printf "export NO_PROXY='%s'\n" "$merged"
+      printf 'export no_proxy=%q\n' "$merged"
+      printf 'export NO_PROXY=%q\n' "$merged"
       ok "终端代理 [no_proxy/NO_PROXY] 已合并本地网段 ✅"
     fi
   else
     for v in no_proxy NO_PROXY; do
-      printf "export %s='%s'\n" "$v" "$TERM_NO_PROXY"
+      printf 'export %s=%q\n' "$v" "$TERM_NO_PROXY"
       ok "终端代理 [$v] 已补充本地网段 ✅"
     done
   fi
 }
 
 term_cmd_off() {
-  local k v other_k any_remaining=0
+  local k v other_k any_remaining=0 snapshot was_set
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_term >&2; exit 0; }
   [ "$P_IFACE_GIVEN" = 0 ] || die "term 不支持 -i"
@@ -1312,12 +1377,31 @@ term_cmd_off() {
     done
   done
   if [ "$any_remaining" -eq 0 ]; then
-    for v in no_proxy NO_PROXY; do
-      if [ "$(env_value "$v")" = "$TERM_NO_PROXY" ]; then
-        printf '[[ "${%s:-}" == %q ]] && unset %s\n' "$v" "$TERM_NO_PROXY" "$v"
-        msg "已取消 nwx 设置的 [$v] ✅"
-      fi
-    done
+    if [ "$(env_value __NWX_NO_PROXY_ACTIVE)" = 1 ]; then
+      for v in no_proxy NO_PROXY; do
+        if [ "$v" = no_proxy ]; then
+          was_set=$(env_value __NWX_NO_PROXY_LOWER_SET)
+          snapshot=$(env_value __NWX_NO_PROXY_LOWER)
+        else
+          was_set=$(env_value __NWX_NO_PROXY_UPPER_SET)
+          snapshot=$(env_value __NWX_NO_PROXY_UPPER)
+        fi
+        if [ "$was_set" = x ]; then
+          printf 'export %s=%q\n' "$v" "$snapshot"
+        else
+          printf 'unset %s\n' "$v"
+        fi
+      done
+      printf 'unset __NWX_NO_PROXY_ACTIVE __NWX_NO_PROXY_LOWER_SET __NWX_NO_PROXY_LOWER __NWX_NO_PROXY_UPPER_SET __NWX_NO_PROXY_UPPER\n'
+      msg "已取消 nwx 合并的本地网段，no_proxy/NO_PROXY 已恢复原值 ✅"
+    else
+      for v in no_proxy NO_PROXY; do
+        if [ "$(env_value "$v")" = "$TERM_NO_PROXY" ]; then
+          printf '[[ "${%s:-}" == %q ]] && unset %s\n' "$v" "$TERM_NO_PROXY" "$v"
+          msg "已取消 nwx 设置的 [$v] ✅"
+        fi
+      done
+    fi
   fi
 }
 
@@ -1512,6 +1596,7 @@ nwx $VERSION - 网络工具统一入口
   shell-init         输出 shell 集成代码（见 nwx help term-proxy）
   install            在 ${INSTALL_PATH} 创建指向本脚本的软链接（只需一次，无需 sudo）
   uninstall          删除软链接
+  version            查看版本号
   help [route|ss|sys-proxy|term-proxy|iface]   查看帮助
 
 示例:
@@ -1540,6 +1625,8 @@ help_route() {
 
 修改路由的命令会自动调用 sudo。
 网段写法: 10.104.0.0/16、192.168.1.0/24；不带掩码视为单个主机 (/32)
+校验路由是否生效依赖 netstat 的 Flags 列，极少数系统上可能误判；
+可用 NWX_SKIP_ROUTE_VERIFY=1 跳过校验，只信任 route 命令自身的返回码。
 -i/--iface 可填 networksetup 的网络服务名（nwx iface 查看，如 "iPhone USB"），
 也可直接填 ifconfig 的设备名（如 en0）。
 
