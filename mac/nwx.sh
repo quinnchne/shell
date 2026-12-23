@@ -6,8 +6,10 @@
 #   term-proxy   终端环境变量代理（需要 shell 集成，见 `nwx help term-proxy`）
 # 运行 `nwx help` 查看用法
 
-VERSION="3.1.1"
-set -u
+VERSION="3.1.2"
+emulate -R zsh
+unalias -m '*' 2>/dev/null || true
+setopt nounset no_aliases
 
 ORIG_ARGS=("$@")
 SELF="${(%):-%x}"
@@ -15,16 +17,18 @@ SELF="${(%):-%x}"
 
 # ======================== 默认配置 ========================
 # 直接修改下面的默认值即可（不再读取任何配置文件）；网卡可在命令中用 -i 临时指定
+# 也可用环境变量覆盖：NWX_DEFAULT_INET_GW、NWX_SS_BIN、NWX_SS_CFG、NWX_SS_PID_FILE、
+# NWX_AUTO_START_SS、NWX_SS_STRICT、NWX_INSTALL_PATH
 
 # --- route ---
-DEFAULT_INET_GW="172.20.10.1"     # route default 不带 -g 时使用的网关
+DEFAULT_INET_GW="${NWX_DEFAULT_INET_GW:-172.20.10.1}"     # route default 不带 -g 时使用的网关
 
 # --- ss ---
-SS_BIN="/Users/sharp/nm/sdk/ss/ssrust/bin/sslocal"
-SS_CFG="/Users/sharp/nm/sdk/ss/ssrust/cfg.json"
-SS_PID_FILE="/Users/sharp/Documents/caches/ss/ssrust/ss_rust_client.pid"
-AUTO_START_SS=1                   # 开启 sys/term 代理时，ss 客户端没运行就自动启动 (1/0)
-SS_STRICT=1                       # 自动启动失败时中止设置代理；改为 0 则仅警告
+SS_BIN="${NWX_SS_BIN:-/Users/sharp/nm/sdk/ss/ssrust/bin/sslocal}"
+SS_CFG="${NWX_SS_CFG:-/Users/sharp/nm/sdk/ss/ssrust/cfg.json}"
+SS_PID_FILE="${NWX_SS_PID_FILE:-/Users/sharp/Documents/caches/ss/ssrust/ss_rust_client.pid}"
+AUTO_START_SS="${NWX_AUTO_START_SS:-1}"   # 开启 sys/term 代理时，ss 客户端没运行就自动启动 (1/0)
+SS_STRICT="${NWX_SS_STRICT:-1}"           # 自动启动失败时中止设置代理；改为 0 则仅警告
 
 # --- sys / term ---
 # 网络服务名称（即"网卡"）可在命令中用 -i 指定，可选值见 `nwx iface`，例如: "Wi-Fi"、"iPhone USB"
@@ -43,7 +47,7 @@ BYPASS_DOMAINS=(
   "172.30.*" "172.31.*" "192.168.*" "fe80::%*"
 )
 
-INSTALL_PATH="$HOME/.local/bin/nwx"   # install 在此创建指向本脚本的软链接
+INSTALL_PATH="${NWX_INSTALL_PATH:-$HOME/.local/bin/nwx}"   # install 在此创建指向本脚本的软链接
 # =========================================================
 
 # ======================== 通用函数 ========================
@@ -92,6 +96,49 @@ normalize_net() {
     $(( (network >> 8) & 255 )) $(( network & 255 )) "$mask"
 }
 
+# Canonical IPv6: 8 lowercase hex groups joined by colon. Accepts [addr].
+# zsh (s.:.) drops empty fields, so :: compression is expanded explicitly.
+ipv6_canonical() {
+  local host=$1
+  [[ $host == \[*\] ]] && host=${host[2,-2]}
+  [[ -n $host ]] || return 1
+
+  if [[ $host == *.* ]]; then
+    local ipv4=${host##*:}
+    valid_ip "$ipv4" || return 1
+    [[ $host == *:* ]] || return 1
+    local -a v4=( ${(s:.:)ipv4} )
+    local hi=$(( v4[1] * 256 + v4[2] )) lo=$(( v4[3] * 256 + v4[4] ))
+    printf -v host '%s:%x:%x' "${host%:*}" "$hi" "$lo"
+  fi
+
+  [[ $host == *:::* || $host == *::*::* ]] && return 1
+  [[ $host == :[^:]* || $host == *[^:]: ]] && return 1
+
+  local -a left=() right=() groups=()
+  local fill g i
+  if [[ $host == *::* ]]; then
+    local before=${host%%::*} after=${host##*::}
+    [[ -n $before ]] && left=( ${(s.:.)before} )
+    [[ -n $after ]] && right=( ${(s.:.)after} )
+    fill=$(( 8 - ${#left[@]} - ${#right[@]} ))
+    (( fill >= 1 )) || return 1
+    groups=( "${left[@]}" )
+    for (( i=0; i<fill; i++ )); do groups+=( 0 ); done
+    groups+=( "${right[@]}" )
+  else
+    groups=( ${(s.:.)host} )
+  fi
+  (( ${#groups[@]} == 8 )) || return 1
+  local out=
+  for g in "${groups[@]}"; do
+    [[ $g =~ ^[a-fA-F0-9]{1,4}$ ]] || return 1
+    printf -v g '%x' $(( 0x$g ))
+    out=${out:+$out:}$g
+  done
+  print -r -- "$out"
+}
+
 valid_host() {
   local host=$1 part
   if [[ $host != *:* ]]; then
@@ -105,17 +152,10 @@ valid_host() {
     done
     return 0
   fi
-  if [[ $host == *.* ]]; then
-    local ipv4=${host##*:}
-    valid_ip "$ipv4" || return 1
-    local -a v4=( ${(s:.:)ipv4} )
-    local hi=$(( v4[1] * 256 + v4[2] )) lo=$(( v4[3] * 256 + v4[4] ))
-    printf -v host '%s:%x:%x' "${host%:*}" "$hi" "$lo"
-  fi
-  [[ $host != *:::* && $host != *::*::* && $host != :[^:]* && $host != *[^:]: ]] || return 1
-  local -a parts=( ${(s.:.)host} )
-  for part in "${parts[@]}"; do [[ $part =~ ^[a-fA-F0-9]{1,4}$ ]] || return 1; done
-  if [[ $host == *::* ]]; then (( $#parts < 8 )); else (( $#parts == 8 )); fi
+  local canon
+  canon=$(ipv6_canonical "$host") || return 1
+  # Unspecified address is not a usable proxy host.
+  [[ $canon != 0:0:0:0:0:0:0:0 ]]
 }
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]; }
 
@@ -126,64 +166,19 @@ url_host() {
 # 判断代理地址是否指向本机。先验证 IPv4，避免 127.* 误匹配域名。
 is_local_proxy_host() {
   local host=${1:l}
+  [[ $host == \[*\] ]] && host=${host[2,-2]}
   [[ $host == localhost ]] && return 0
-  # 匹配所有 IPv6 环回地址写法
   if [[ $host == *:* ]]; then
-    # 处理 IPv4 映射地址的点分十进制结尾（如 ::ffff:127.0.0.1）
-    if [[ $host == *.* ]]; then
-      local ipv4=${host##*:}
-      valid_ip "$ipv4" || return 1
-      local -a v4=( ${(s:.:)ipv4} )
-      local hi=$(( v4[1] * 256 + v4[2] )) lo=$(( v4[3] * 256 + v4[4] ))
-      printf -v host '%s:%x:%x' "${host%:*}" "$hi" "$lo"
-    fi
-    # 简单匹配环回：所有格式的 ::1 和 IPv4 映射环回
-    # ::1 变体：::1、0:0:0:0:0:0:0:1、0::1、::0:1 等
-    # 先把 :: 替换为 :0: 重复，确保总共有 8 段
-    local tmp="$host"
-    if [[ $tmp == *::* ]]; then
-      local before="${tmp%%::*}" after="${tmp##*::}"
-      local -a before_parts after_parts
-      # 处理空字符串分割问题
-      if [ -n "$before" ]; then before_parts=( ${(s.:.)before} ); else before_parts=(); fi
-      if [ -n "$after" ]; then after_parts=( ${(s.:.)after} ); else after_parts=(); fi
-      local fill=$((8 - ${#before_parts[@]} - ${#after_parts[@]}))
-      tmp="$before"
-      local i
-      for ((i=0; i<fill; i++)); do tmp+=":0"; done
-      if [ -n "$after" ]; then tmp+=":$after"; fi
-    fi
-    local -a parts=( ${(s.:.)tmp} )
-    # 必须 8 段
-    (( ${#parts[@]} == 8 )) || return 1
-    # 先检查是不是纯环回地址 ::1：前 7 段全是 0，第 8 段是 1
-    local p all_zero=1
-    i=1
-    for ((; i<=7; i++)); do
-      p="${parts[i]}"
-      # 允许前导零省略，允许全零
-      if [[ ! $p =~ ^0*$ ]]; then all_zero=0; break; fi
-    done
-    if (( all_zero == 1 )); then
-      # 第 8 段必须是 1
-      [[ ${parts[8]} =~ ^0*1$ ]] && return 0
-    fi
-    # 再检查 IPv4 映射环回 ::ffff:127.x.x.x：前 5 段全零，第6段 ffff，最后两段合起来是 127.x.x.x
-    all_zero=1
-    i=1
-    for ((; i<=5; i++)); do
-      p="${parts[i]}"
-      [[ $p =~ ^0*$ ]] || { all_zero=0; break; }
-    done
-    (( all_zero == 1 )) || return 1
-    p="${parts[6]}"
-    [[ $p =~ ^0*[fF][fF][fF][fF]$ ]] || return 1
-    # 最后两段是 IPv4 地址，每段转成十进制后合并
+    local canon
+    canon=$(ipv6_canonical "$host") || return 1
+    [[ $canon == 0:0:0:0:0:0:0:1 ]] && return 0
+    [[ $canon == 0:0:0:0:0:ffff:* ]] || return 1
+    local -a parts=( ${(s.:.)canon} )
     local hi=$(( 0x${parts[7]} )) lo=$(( 0x${parts[8]} ))
     local mapped_v4="$(( (hi >> 8) & 255 )).$(( hi & 255 )).$(( (lo >> 8) & 255 )).$(( lo & 255 ))"
     valid_ip "$mapped_v4" || return 1
-    [[ $mapped_v4 == 127.* ]] && return 0
-    return 1
+    [[ $mapped_v4 == 127.* ]]
+    return
   fi
   valid_ip "$host" || return 1
   [[ $host == 127.* ]]
@@ -383,6 +378,8 @@ do_route_del() {
       return 1
     fi
     ok "已删除: $net${dev:+ (限定网卡 $dev)}"
+  elif [[ $out == *"not in table"* ]]; then
+    ok "不存在，无需删除: $net${dev:+ (限定网卡 $dev)}"
   else
     echo "删除失败: $net ($out)" >&2; return 1
   fi
@@ -552,6 +549,12 @@ cmd_route() {
 }
 
 # ======================== ss：Shadowsocks(rust) 客户端 ========================
+# True if $1 contains $2 as a full token (not a prefix of a longer path).
+ss_args_has() {
+  local args=$1 token=$2
+  [[ $args == "$token" || $args == "$token "* || $args == *" $token" || $args == *" $token "* ]]
+}
+
 # 只认当前用户、进程名匹配且启动参数包含正确配置和 PID 文件的实例；状态查询不改动 PID 文件。
 ss_owned() {
   local pid=$1 info owner name args
@@ -559,9 +562,8 @@ ss_owned() {
   info=$(ps -ww -p "$pid" -o uid=,ucomm=,command= 2>/dev/null) || return 1
   read -r owner name args <<<"$info"
   [[ $owner == "$EUID" && $name == "$SS_PROC_NAME" ]] || return 1
-  # ps joins argv into one string. Quoted variable expansions keep path metacharacters literal.
-  [[ $args == *" -c $SS_CFG "* || $args == *" -c$SS_CFG "* || $args == "$SS_BIN -c "* ]] || return 1
-  [[ $args == *" --daemonize-pid $SS_PID_FILE" ]]
+  ss_args_has "$args" "-c $SS_CFG" || ss_args_has "$args" "-c$SS_CFG" || return 1
+  ss_args_has "$args" "--daemonize-pid $SS_PID_FILE"
 }
 
 ss_pid() {
@@ -573,13 +575,14 @@ ss_pid() {
 }
 
 # 一次加锁覆盖 restart 的两个步骤。子 shell 退出自动释放锁，不删除锁文件。
+# 失败用 return 1（不要 die）：此函数本身是子 shell，die 只会结束子 shell。
 ss_locked() (
   local lock="${SS_PID_FILE}.lock" fd
-  ( umask 077; mkdir -p "$(dirname "$SS_PID_FILE")" ) || die "无法创建 PID 目录"
-  zmodload zsh/system || die "无法加载 zsh/system"
-  ( umask 077; : >>"$lock" ) || die "无法打开锁文件: $lock"
-  zsystem flock -t 10 -f fd "$lock" || die "无法获取 ss 操作锁，请稍后重试"
-  [[ ! -L $SS_PID_FILE ]] || die "PID 文件不能是符号链接"
+  ( umask 077; mkdir -p "$(dirname "$SS_PID_FILE")" ) || { echo "错误: 无法创建 PID 目录" >&2; return 1; }
+  zmodload zsh/system || { echo "错误: 无法加载 zsh/system" >&2; return 1; }
+  ( umask 077; : >>"$lock" ) || { echo "错误: 无法打开锁文件: $lock" >&2; return 1; }
+  zsystem flock -t 10 -f fd "$lock" || { echo "错误: 无法获取 ss 操作锁，请稍后重试" >&2; return 1; }
+  [[ ! -L $SS_PID_FILE ]] || { echo "错误: PID 文件不能是符号链接" >&2; return 1; }
   "ss_cmd_$1"
 )
 
@@ -609,11 +612,35 @@ ss_find() {
 
 # 从 sslocal 配置读出每个本地监听的代理类型，每行输出 "<地址>:<端口> <类型>"
 # 支持 locals 数组和旧版顶层 local_address/local_port 两种写法；未写 protocol 时按 sslocal 默认值 socks
-# 依赖 macOS 12+ 的 plutil -extract ... raw；读不出来时不输出（端口照常显示，只是不带类型）
-# 注意：plutil 仅支持标准 JSON，JSON 注释会导致解析失败，不影响代理功能，仅无法显示端口类型
+# 优先一次 python3 解析；否则用 plutil。读不出来时不输出（端口照常显示，只是不带类型）
+# 注意：仅支持标准 JSON，JSON 注释会导致解析失败，不影响代理功能，仅无法显示端口类型
 ss_local_protos() {
   local n i proto addr port
   [ -r "$SS_CFG" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(2)
+
+def emit(addr, port, proto):
+    if port is None or port == "":
+        return
+    proto = proto or "socks"
+    addr = "" if addr is None else addr
+    print("%s:%s %s" % (addr, port, proto))
+
+locs = d.get("locals")
+if isinstance(locs, list):
+    for item in locs:
+        if isinstance(item, dict):
+            emit(item.get("local_address", ""), item.get("local_port"), item.get("protocol"))
+elif "local_port" in d:
+    emit(d.get("local_address", ""), d.get("local_port"), d.get("protocol"))
+' "$SS_CFG" && return 0
+  fi
   command -v plutil >/dev/null 2>&1 || return 0
   if n=$(plutil -extract locals raw -o - "$SS_CFG" 2>/dev/null); then
     case $n in ''|*[!0-9]*) return 0 ;; esac
@@ -698,7 +725,7 @@ ss_cmd_status() {
 }
 
 ss_cmd_start() {
-  local pid i ports have_lsof=1
+  local pid i ports have_lsof=1 seen="" leftover=""
   [ -x "$SS_BIN" ] || die "找不到可执行文件: $SS_BIN"
   [ -r "$SS_CFG" ] || die "找不到配置文件: $SS_CFG"
   mkdir -p "$(dirname "$SS_PID_FILE")" || die "无法创建 PID 目录"
@@ -720,22 +747,34 @@ ss_cmd_start() {
   pid=""; i=0
   while [ $i -lt 30 ]; do
     if pid=$(ss_pid); then
+      seen=$pid
       if (( have_lsof )); then
         lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN >/dev/null 2>&1 && break
       else
-        # lsof 不可用，只检查进程是否存在
         kill -0 "$pid" 2>/dev/null && break
       fi
     fi
     pid=""; sleep 0.1; i=$((i+1))
   done
+  if [ -z "$pid" ] && (( ! have_lsof )); then
+    leftover=$(<"$SS_PID_FILE" 2>/dev/null) || leftover=""
+    if [[ -n $leftover ]] && ss_owned "$leftover"; then
+      pid=$leftover
+    fi
+  fi
   if [ -z "$pid" ]; then
+    leftover=$seen
+    if [ -z "$leftover" ] && [[ -f $SS_PID_FILE && ! -L $SS_PID_FILE ]]; then
+      leftover=$(<"$SS_PID_FILE") || leftover=""
+    fi
+    if [[ -n $leftover ]]; then
+      kill_gracefully "$leftover" || true
+    fi
+    rm -f "$SS_PID_FILE" 2>/dev/null || true
     if (( have_lsof )); then
       die "启动后未检测到本实例的 TCP 监听，请检查配置: $SS_CFG"
     else
-      # 没有 lsof 时放宽检测，只要 PID 文件存在即可
-      pid=$(<"$SS_PID_FILE" 2>/dev/null) || die "启动后未找到 PID 文件，请检查配置: $SS_CFG"
-      ss_owned "$pid" || die "启动后进程不匹配，请检查配置: $SS_CFG"
+      die "启动后未找到匹配进程，请检查配置: $SS_CFG"
     fi
   fi
 
@@ -883,28 +922,28 @@ resolve_iface_service() {
   echo "$svc"
 }
 
-# gui_field <类型> <网卡> <字段: Enabled|Server|Port>
-gui_field() {
-  gui_flags "$1"
+# One networksetup GET; prints Enabled|Server|Port
+gui_proxy_tuple() {
   local output
+  gui_flags "$1"
   output=$(networksetup "$G_GET" "$2" 2>/dev/null) || return 1
-  printf '%s\n' "$output" | awk -F': ' -v k="$3" '$1==k{print $2; exit}'
+  printf '%s\n' "$output" | awk -F': ' '$1=="Enabled"{e=$2} $1=="Server"{s=$2} $1=="Port"{p=$2} END{print e "|" s "|" p}'
 }
 
 gui_set_one() {
   local kind=$1 svc=$2 host=$3 port=$4
   local info en server cur_port
-  gui_flags "$kind"
-  info=$(networksetup "$G_GET" "$svc" 2>/dev/null) || {
+  info=$(gui_proxy_tuple "$kind" "$svc") || {
     echo "读取 $kind 系统代理状态失败 [$svc] ❌" >&2
     return 1
   }
-  info=$(printf '%s\n' "$info" | awk -F': ' '$1=="Enabled"{e=$2} $1=="Server"{s=$2} $1=="Port"{p=$2} END{print e "|" s "|" p}')
   IFS='|' read -r en server cur_port <<<"$info"
   if [ "$en" = "Yes" ] && [ "$server" = "$host" ] && [ "$cur_port" = "$port" ]; then
     msg "网卡 [$svc] 的 $kind 系统代理已是 [$host:$port] ✅"
     return 0
   fi
+  gui_flags "$kind"
+  # 第四个参数是 authenticated，不是开关；此命令会打开代理。
   if networksetup "$G_SET" "$svc" "$host" "$port" off; then
     ok "已设置网卡 [$svc] 的 $kind 系统代理 [$host:$port] ✅"
   else
@@ -915,26 +954,29 @@ gui_set_one() {
 gui_restore_one() {
   local kind=$1 svc=$2 enabled=$3 host=$4 port=$5
   gui_flags "$kind"
-  if [ "$enabled" = Yes ]; then
-    networksetup "$G_SET" "$svc" "$host" "$port" on
-  else
-    networksetup "$G_SET" "$svc" "$host" "$port" off
+  # G_SET 总会打开代理，第四个参数是 authenticated。先写回 host/port（关认证），
+  # 原来若是关的再 G_STATE off。
+  networksetup "$G_SET" "$svc" "$host" "$port" off || return 1
+  if [ "$enabled" != Yes ]; then
+    networksetup "$G_STATE" "$svc" off || return 1
   fi
+  return 0
 }
 
 gui_unset_one() {
-  local kind=$1 svc=$2 ok=0 enabled
-  gui_flags "$kind"
-  enabled=$(gui_field "$kind" "$svc" Enabled) || {
+  local kind=$1 svc=$2 ok=0 enabled info
+  info=$(gui_proxy_tuple "$kind" "$svc") || {
     echo "  [$svc] 无法读取系统代理 [$kind] 状态，未执行关闭 ❌" >&2
     return 1
   }
+  IFS='|' read -r enabled _ _ <<<"$info"
   if [ "$enabled" != Yes ]; then
     msg "  [$svc] 系统代理 [$kind] 未设置，无需关闭"
     return 0
   fi
   # Preserve the user's configured server and port. Setting Empty first can
   # re-enable the proxy and can also destroy a configuration unrelated to nwx.
+  gui_flags "$kind"
   if networksetup "$G_STATE" "$svc" off >/dev/null 2>&1; then
     ok=1
   fi
@@ -975,9 +1017,7 @@ sys_cmd_on() {
     host=${P_HOST:-$(kind_host "$k")}; port=${P_PORT:-$(kind_port "$k")}
     valid_host "$host" || die "主机格式不正确: $host"
     valid_port "$port" || die "端口格式不正确: $port"
-    gui_flags "$k"
-    info=$(networksetup "$G_GET" "$P_IFACE" 2>/dev/null) || die "读取 $k 系统代理状态失败 [$P_IFACE]，未修改任何代理"
-    info=$(printf '%s\n' "$info" | awk -F': ' '$1=="Enabled"{e=$2} $1=="Server"{s=$2} $1=="Port"{p=$2} END{print e "|" s "|" p}')
+    info=$(gui_proxy_tuple "$k" "$P_IFACE") || die "读取 $k 系统代理状态失败 [$P_IFACE]，未修改任何代理"
     IFS='|' read -r enabled server current_port <<<"$info"
     [ -n "$enabled" ] && [ -n "$server" ] && [ -n "$current_port" ] || die "无法解析 $k 系统代理状态 [$P_IFACE]，未修改任何代理"
     set_kinds+=("$k"); set_hosts+=("$host"); set_ports+=("$port")
@@ -995,46 +1035,42 @@ sys_cmd_on() {
     return 1
   fi
   # 所有代理都设置成功后再更新绕过域名
-  if [ "$set_ok" -eq 1 ]; then
-    local -a merged_bypass=()
-    local existing_out d
-    # 读取失败时绝不能继续写默认列表，否则可能覆盖用户已有的绕过域名。
-    if ! existing_out=$(LC_ALL=C networksetup -getproxybypassdomains "$P_IFACE" 2>/dev/null); then
-      msg "读取网卡 [$P_IFACE] 的现有绕过域名失败，未修改绕过域名 ❌"
-      for ((i=1; i<=${#set_kinds[@]}; i++)); do
-        gui_restore_one "${set_kinds[i]}" "$P_IFACE" "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}" || msg "回滚 ${set_kinds[i]} 系统代理失败 [$P_IFACE]"
-      done
-      return 1
-    fi
-    # 用小写键做去重判断（大小写不敏感），但保留原始大小写写回列表，
-    # 避免 *.Local 和 *.local 这类只有大小写不同的域名被当成两条不同记录各自保留。
-    local -A seen_bypass=()
-    local dl
-    while IFS= read -r d; do
-      [ -n "$d" ] || continue
-      [[ $d == *"aren't any"* ]] && continue
-      dl=${d:l}
-      [[ -n ${seen_bypass[$dl]:-} ]] && continue
-      seen_bypass[$dl]=1
-      merged_bypass+=("$d")
-    done <<<"$existing_out"
-    for d in "${BYPASS_DOMAINS[@]}"; do
-      dl=${d:l}
-      [[ -n ${seen_bypass[$dl]:-} ]] && continue
-      seen_bypass[$dl]=1
-      merged_bypass+=("$d")
+  local -a merged_bypass=()
+  local existing_out d
+  # 读取失败时绝不能继续写默认列表，否则可能覆盖用户已有的绕过域名。
+  if ! existing_out=$(LC_ALL=C networksetup -getproxybypassdomains "$P_IFACE" 2>/dev/null); then
+    msg "读取网卡 [$P_IFACE] 的现有绕过域名失败，未修改绕过域名 ❌"
+    for ((i=1; i<=${#set_kinds[@]}; i++)); do
+      gui_restore_one "${set_kinds[i]}" "$P_IFACE" "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}" || msg "回滚 ${set_kinds[i]} 系统代理失败 [$P_IFACE]"
     done
-    if networksetup -setproxybypassdomains "$P_IFACE" "${merged_bypass[@]}"; then
-      ok "已设置绕过域名 (${#merged_bypass[@]} 条) ✅"
-    else
-      msg "设置网卡 [$P_IFACE] 的绕过域名失败 ❌"
-      rc=1
-      for ((i=1; i<=${#set_kinds[@]}; i++)); do
-        gui_restore_one "${set_kinds[i]}" "$P_IFACE" "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}" || msg "回滚 ${set_kinds[i]} 系统代理失败 [$P_IFACE]"
-      done
-    fi
-  elif [ "$rc" -eq 1 ]; then
-    msg "部分代理设置失败，未修改绕过域名 ❌"
+    return 1
+  fi
+  # 用小写键做去重判断（大小写不敏感），但保留原始大小写写回列表，
+  # 避免 *.Local 和 *.local 这类只有大小写不同的域名被当成两条不同记录各自保留。
+  local -A seen_bypass=()
+  local dl
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [[ $d == *"aren't any"* ]] && continue
+    dl=${d:l}
+    [[ -n ${seen_bypass[$dl]:-} ]] && continue
+    seen_bypass[$dl]=1
+    merged_bypass+=("$d")
+  done <<<"$existing_out"
+  for d in "${BYPASS_DOMAINS[@]}"; do
+    dl=${d:l}
+    [[ -n ${seen_bypass[$dl]:-} ]] && continue
+    seen_bypass[$dl]=1
+    merged_bypass+=("$d")
+  done
+  if networksetup -setproxybypassdomains "$P_IFACE" "${merged_bypass[@]}"; then
+    ok "已设置绕过域名 (${#merged_bypass[@]} 条) ✅"
+  else
+    msg "设置网卡 [$P_IFACE] 的绕过域名失败 ❌"
+    rc=1
+    for ((i=1; i<=${#set_kinds[@]}; i++)); do
+      gui_restore_one "${set_kinds[i]}" "$P_IFACE" "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}" || msg "回滚 ${set_kinds[i]} 系统代理失败 [$P_IFACE]"
+    done
   fi
   return $rc
 }
@@ -1047,7 +1083,7 @@ sys_cmd_off() {
   require_macos
   if [ "$P_IFACE_GIVEN" = 1 ]; then
     P_IFACE=$(resolve_iface_service "$P_IFACE") || exit 1
-    gui_off_brief "$P_IFACE" "" || rc=1
+    gui_off_brief "$P_IFACE" "" </dev/null || rc=1
   else
     # 同一次操作复用服务列表快照，避免重复查询及进程替换吞掉错误。
     services_out=$(gui_list_services) || { msg "无法读取网络服务列表，未关闭任何系统代理 ❌"; return 1; }
@@ -1057,7 +1093,7 @@ sys_cmd_off() {
       svc=${line#\*}; note=""
       if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
       if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
-      gui_off_brief "$svc" "$note" || rc=1
+      gui_off_brief "$svc" "$note" </dev/null || rc=1
     done <<<"$services_out"
   fi
   return $rc
@@ -1097,14 +1133,13 @@ default_iface() {
   default_iface_from_list "$services_out"
 }
 
-# 单张网卡的详细状态（networksetup 原始输出）
+# 单张网卡的详细状态
 gui_status_detail() {
-  local svc=$1 k en server port rc=0
+  local svc=$1 k info en server port rc=0
   for k in ${(z)$(kinds_of "$P_KIND")}; do
-    en=$(gui_field "$k" "$svc" Enabled) || { echo "[$svc] 系统代理 [$k] 状态读取失败 ❌" >&2; rc=1; continue; }
+    info=$(gui_proxy_tuple "$k" "$svc") || { echo "[$svc] 系统代理 [$k] 状态读取失败 ❌" >&2; rc=1; continue; }
+    IFS='|' read -r en server port <<<"$info"
     if [ "$en" = Yes ]; then
-      server=$(gui_field "$k" "$svc" Server) || { rc=1; continue; }
-      port=$(gui_field "$k" "$svc" Port) || { rc=1; continue; }
       echo "[$svc] 系统代理 [$k] 已设置: $server:$port ✅"
     else
       echo "[$svc] 系统代理 [$k] 未设置 ❌"
@@ -1121,13 +1156,11 @@ gui_status_brief() {
   local bypass_out d
   echo "[$svc]$note"
   for k in ${(z)$(kinds_of "$kinds")}; do
-    gui_flags "$k"
-    info=$(networksetup "$G_GET" "$svc" 2>/dev/null) || {
+    info=$(gui_proxy_tuple "$k" "$svc") || {
       printf '  [%s] 系统代理 [%s] 状态读取失败 ❌\n' "$svc" "$k" >&2
       rc=1
       continue
     }
-    info=$(printf '%s\n' "$info" | awk -F': ' '$1=="Enabled"{e=$2} $1=="Server"{s=$2} $1=="Port"{p=$2} END{print e "|" s "|" p}')
     IFS='|' read -r en server port <<<"$info"
     if [ "$en" = "Yes" ]; then
       printf '  [%s] 系统代理 [%s] 已设置: %s:%s ✅\n' "$svc" "$k" "$server" "$port"
@@ -1619,7 +1652,7 @@ help_route() {
   delete <网段>... [-i <网卡>]          删除路由（别名: del, rm），-i 同上
   list [关键字]                        查看 IPv4 路由表（别名: ls），可按关键字过滤
   check <IP>                           查看某个 IP 实际走哪个网关/网卡（别名: get）
-  default [-g <网关>] [-i <网卡>]      设置全局 default 网关，默认 $DEFAULT_INET_GW（与 add/delete 一致，需用 -g 指定，可选 -i 限定网卡）
+  default [-g <网关>] [-i <网卡>]      设置 default 网关；省略 -g 时使用 $DEFAULT_INET_GW；可选 -i 限定网卡
   apply -f <文件>                      批量应用路由文件
                                       每行一条: <网段> <网关>（网关不能省略），# 开头为注释
 
@@ -1653,7 +1686,9 @@ help_ss() {
 可执行文件: $SS_BIN
 配置文件:   $SS_CFG
 PID 文件:   $SS_PID_FILE
-以上路径在脚本顶部的默认配置中修改。ss 命令无需 sudo。
+以上路径在脚本顶部的默认配置中修改，也可用环境变量覆盖：
+  NWX_SS_BIN、NWX_SS_CFG、NWX_SS_PID_FILE、NWX_AUTO_START_SS、NWX_SS_STRICT
+ss 命令无需 sudo。
 EOF
 }
 
