@@ -1153,20 +1153,58 @@ gui_list_services() {
   printf '%s\n' "$NWX_ALL_SERVICES_CACHE"
 }
 
-# 从已读取的列表确定默认网卡：第一张未禁用的网卡；全部禁用时回退到第一项。
+# 默认只返回服务名；list 模式用同一次检测结果展示所有服务，不改变系统服务顺序。
 default_iface_from_list() {
-  local list=$1 line fallback=""
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    [ -n "$fallback" ] || fallback=${line#\*}
-    case $line in
-      \**) continue ;;
-    esac
-    print -r -- "$line"
-    return 0
-  done <<<"$list"
-  [ -n "$fallback" ] || return 1
-  print -r -- "$fallback"
+  local list=$1 mode=${2:-name} pairs routes active links
+  pairs=$(nwx_get_service_order | service_order_pairs)
+  routes=$({
+    LC_ALL=C route -n get default 2>/dev/null
+    LC_ALL=C route -n get -inet6 default 2>/dev/null
+  } | awk '$1 == "interface:" {print $2}')
+  # VPN 的默认路由可能指向 utun；按系统给出的活动接口顺序寻找可配置的底层服务。
+  active=$(LC_ALL=C scutil --nwi 2>/dev/null | awk '/^Network interfaces:/ {for (i=3;i<=NF;i++) print $i}')
+  links=$(LC_ALL=C ifconfig -a 2>/dev/null | awk '
+    /^[^[:space:]]+:/ {dev=$1; sub(/:$/, "", dev)}
+    $1=="status:" && $2=="active" {print dev}')
+
+  # 同级按原服务顺序选择；无连接时取第一项未禁用的服务，全部禁用时沿用原回退行为。
+  NWX_PAIRS="$pairs" NWX_ROUTES="$routes" NWX_ACTIVE="$active" NWX_LINKS="$links" awk -v mode="$mode" '
+    BEGIN {
+      n=split(ENVIRON["NWX_PAIRS"], rows, "\n")
+      for (i=1;i<=n;i++) {
+        split(rows[i], pair, "\t")
+        device[pair[1]]=pair[2]
+      }
+      n=split(ENVIRON["NWX_ROUTES"] "\n" ENVIRON["NWX_ACTIVE"], candidates, "\n")
+      for (i=1;i<=n;i++) {
+        d=candidates[i]
+        if (d!="" && d !~ /^utun[0-9]+$/ && !(d in rank)) rank[d]=i
+      }
+      count=split(ENVIRON["NWX_LINKS"], candidates, "\n")
+      for (i=1;i<=count;i++) if (candidates[i]!="") linked[candidates[i]]=1
+    }
+    NF {
+      total++
+      disabled[total]=sub(/^\*/, "")
+      name[total]=$0
+      d=device[$0]
+      score=(d in rank) ? rank[d] : (d in linked) ? n+1 : n+2
+      state[total]=disabled[total] ? "已禁用" : score<=n+1 ? "已连接" : "未连接"
+      if (disabled[total]) score=n+3
+      if (!best || score<lowest) {best=total; lowest=score}
+    }
+    function show(i, d) {
+      d=device[name[i]]
+      printf "  %-24s %-10s %s%s\n", name[i], (d ? d : "-"), state[i], (i==best ? "（默认）" : "")
+    }
+    END {
+      if (!best) exit 1
+      if (mode=="name") {print name[best]; exit}
+      print "  网络服务                 设备名     状态"
+      show(best)
+      for (i=1;i<=total;i++) if (i!=best) show(i)
+      print "\n当前默认网卡（sys-proxy on 不带 -i 时使用）: " name[best]
+    }' <<<"$list"
 }
 
 default_iface() {
@@ -1266,7 +1304,7 @@ iface_set_disable_until_needed() {
 }
 
 cmd_iface() {
-  local sub=${1:-list} service target output services_out def
+  local sub=${1:-list} service target services_out
   if [ $# -gt 0 ]; then shift; fi
   case $sub in
     list|ls|help|-h|--help)
@@ -1276,12 +1314,8 @@ cmd_iface() {
         return 0
       fi
       require_macos
-      output=$(networksetup -listallnetworkservices 2>/dev/null) || die "无法读取网络服务列表"
-      services_out=$(printf '%s\n' "$output" | sed '1d') || die "无法解析网络服务列表"
-      def=$(default_iface_from_list "$services_out") || die "网络服务列表为空"
-      print -r -- "$output"
-      echo
-      echo "当前默认网卡（sys-proxy on 不带 -i 时使用，取列表中第一张未禁用的网卡）: $def"
+      services_out=$(gui_list_services) || die "无法读取网络服务列表"
+      default_iface_from_list "$services_out" list || die "无法确定默认网卡"
       ;;
     first|move-first)
       [ $# -eq 1 ] || die "用法: nwx iface first <网卡>"
@@ -1700,12 +1734,13 @@ help_iface() {
   cat <<'EOF'
 用法: nwx iface [子命令] [网卡]
 
-  (无参数)                              列出所有网络服务和当前顺序首位
+  (无参数)                              列出网络服务、设备名和连接状态，默认网卡置顶显示
   first <网卡>                          将指定网络服务调整到网络服务顺序第一位
   disable-unless-needed <网卡>          开启指定接口的"需要时才启用"(Disable unless needed)
   enable-when-needed <网卡>             关闭指定接口的"需要时才启用"(Disable unless needed)，即始终启用
 
-网卡可填网络服务名（例如 "iPhone USB"）或 BSD 设备名（例如 en5）。
+默认优先选择默认路由对应的网卡，其次选择活动网卡，离线时按网络服务顺序回退。
+置顶显示不会更改系统服务顺序。网卡可填网络服务名（例如 "iPhone USB"）或 BSD 设备名（例如 en5）。
 修改网络设置需要管理员权限；macOS 会在需要时提示授权。
 
 示例:
@@ -1719,7 +1754,7 @@ help_sys() {
   cat <<EOF
 用法: nwx sys-proxy [socks|http|https|all] [选项] <on|off|status>
 
-  on      设置系统代理并合并绕过域名；不带 -i 时使用 nwx iface 列表中第一张未禁用的网卡；
+  on      设置系统代理并合并绕过域名；不带 -i 时使用 nwx iface 显示的默认网卡；
           本地 ss 没运行时自动启动（AUTO_START_SS=${AUTO_START_SS}，严格模式=${SS_STRICT}）
   off     关闭系统代理但保留服务器和绕过域名配置；不带 -i 时处理全部网卡
   status  查看系统代理状态和绕过域名；不带 -i 时列出全部网卡，带 -i 时查看单张网卡
