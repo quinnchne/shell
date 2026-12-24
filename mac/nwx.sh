@@ -62,6 +62,14 @@ need_root() {
   [ "$(id -u)" -eq 0 ] && return 0
   # ss 命令永远不会走到这里（ss 不需要 root），所以不会出现 root 拥有 PID 文件的问题
   command -v sudo >/dev/null 2>&1 || die "提权失败：找不到 sudo，请检查是否安装"
+  local -a env_args=()
+  local var
+  for var in NWX_DEFAULT_INET_GW NWX_SKIP_ROUTE_VERIFY NWX_SS_BIN NWX_SS_CFG NWX_SS_PID_FILE NWX_AUTO_START_SS NWX_SS_STRICT NWX_INSTALL_PATH; do
+    (( ${(P)+var} )) && env_args+=("${var}=${(P)var}")
+  done
+  if (( ${#env_args[@]} > 0 )); then
+    exec sudo -- env "${env_args[@]}" "$SELF" "${ORIG_ARGS[@]}"
+  fi
   exec sudo -- "$SELF" "${ORIG_ARGS[@]}"
 }
 
@@ -158,6 +166,12 @@ valid_host() {
   [[ $canon != 0:0:0:0:0:0:0:0 ]]
 }
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -le 65535 ]; }
+
+plain_host() {
+  local h=$1
+  [[ $h == \[*\] ]] && h=${h[2,-2]}
+  print -r -- "$h"
+}
 
 url_host() {
   [[ $1 == *:* && $1 != \[*\] ]] && printf '[%s]' "$1" || printf '%s' "$1"
@@ -264,9 +278,9 @@ nwx_get_service_order() {
 # 这是服务名/设备名互转的统一实现，避免在多个函数里重复同一段 awk。
 service_order_pairs() {
   awk '
-    /^\([0-9]+\) / {
+    /^\(([0-9]+|\*)\) / {
       svc=$0
-      sub(/^\([0-9]+\) /, "", svc)
+      sub(/^\(([0-9]+|\*)\) /, "", svc)
       sub(/^\*/, "", svc)
       next
     }
@@ -274,7 +288,10 @@ service_order_pairs() {
       d=$0
       sub(/^.*Device: /, "", d)
       sub(/\).*$/, "", d)
-      if (svc != "") print svc "\t" d
+      if (svc != "") {
+        print svc "\t" d
+        svc=""
+      }
     }'
 }
 
@@ -561,7 +578,10 @@ ss_owned() {
   [[ $pid =~ ^[1-9][0-9]{0,8}$ && $pid != 1 ]] || return 1
   info=$(ps -ww -p "$pid" -o uid=,ucomm=,command= 2>/dev/null) || return 1
   read -r owner name args <<<"$info"
-  [[ $owner == "$EUID" && $name == "$SS_PROC_NAME" ]] || return 1
+  [[ $owner == "$EUID" && $name == "${SS_PROC_NAME[1,15]}" ]] || return 1
+  if (( ${#SS_PROC_NAME} > 15 )); then
+    [[ $args == "$SS_BIN "* || $args == "$SS_PROC_NAME "* || ${args%% *} == */"$SS_PROC_NAME" ]] || return 1
+  fi
   ss_args_has "$args" "-c $SS_CFG" || ss_args_has "$args" "-c$SS_CFG" || return 1
   ss_args_has "$args" "--daemonize-pid $SS_PID_FILE"
 }
@@ -591,7 +611,7 @@ ss_locked() (
 ss_find() {
   local mode=${1:-} pid candidate candidates rc
   if pid=$(ss_pid); then print -r -- "$pid"; return 0; fi
-  candidates=$(pgrep -x "$SS_PROC_NAME")
+  candidates=$(pgrep -x "${SS_PROC_NAME[1,15]}")
   rc=$?
   (( rc < 2 )) || return 2
   pid=""
@@ -739,9 +759,16 @@ ss_cmd_start() {
   fi
 
   rm -f "$SS_PID_FILE" || die "无法移除失效的 PID 文件"
-  local ss_err
-  # 日志由 sslocal 自身的配置(按日期命名)决定，nwx 不再额外指定或创建日志文件
-  ss_err=$("$SS_BIN" -c "$SS_CFG" --daemonize-pid "$SS_PID_FILE" 2>&1) || die "$SS_PROC_NAME 启动失败: $ss_err"
+  local ss_err_file ss_err=""
+  ss_err_file=$(mktemp "${TMPDIR:-/tmp}/nwx_ss_start.XXXXXX") || die "无法创建临时文件"
+  # 日志由 sslocal 自身的配置(按日期命名)决定，nwx 不再额外指定或创建日志文件；
+  # 重定向到临时文件而非 $(...)，避免守护进程未关闭继承的管道 FD 导致永久阻塞。
+  if ! "$SS_BIN" -c "$SS_CFG" --daemonize-pid "$SS_PID_FILE" >"$ss_err_file" 2>&1; then
+    ss_err=$(<"$ss_err_file")
+    rm -f "$ss_err_file"
+    die "$SS_PROC_NAME 启动失败: $ss_err"
+  fi
+  rm -f "$ss_err_file"
 
   # 守护进程写 pid 文件有延迟，最多等 3 秒
   pid=""; i=0
@@ -882,6 +909,7 @@ kind_port() {
 # 解析 [socks|http|https|all] [-i 网卡] [-H 主机] [-P 端口] [-h]
 # 结果放在全局变量 P_KIND P_IFACE P_IFACE_GIVEN P_HOST P_PORT P_HELP
 parse_proxy_args() {
+  local kind_given=0
   P_KIND=all; P_IFACE=""; P_IFACE_GIVEN=0; P_HOST=""; P_PORT=""; P_HELP=0
   while [ $# -gt 0 ]; do
     case $1 in
@@ -889,7 +917,9 @@ parse_proxy_args() {
       -H|--host)  [ $# -ge 2 ] || die "$1 需要指定主机"; P_HOST=$2; shift 2 ;;
       -P|--port)  [ $# -ge 2 ] || die "$1 需要指定端口"; P_PORT=$2; shift 2 ;;
       -h|--help)  P_HELP=1; shift ;;
-      socks|http|https|all) P_KIND=$1; shift ;;
+      socks|http|https|all)
+        (( kind_given )) && die "代理类型只能指定一次（已指定 $P_KIND，又指定了 $1）"
+        P_KIND=$1; kind_given=1; shift ;;
       *) die "未知参数: $1" ;;
     esac
   done
@@ -931,7 +961,8 @@ gui_proxy_tuple() {
 }
 
 gui_set_one() {
-  local kind=$1 svc=$2 host=$3 port=$4
+  local kind=$1 svc=$2 host port=$4
+  host=$(plain_host "$3")
   local info en server cur_port
   info=$(gui_proxy_tuple "$kind" "$svc") || {
     echo "读取 $kind 系统代理状态失败 [$svc] ❌" >&2
@@ -954,9 +985,12 @@ gui_set_one() {
 gui_restore_one() {
   local kind=$1 svc=$2 enabled=$3 host=$4 port=$5
   gui_flags "$kind"
-  # G_SET 总会打开代理，第四个参数是 authenticated。先写回 host/port（关认证），
-  # 原来若是关的再 G_STATE off。
-  networksetup "$G_SET" "$svc" "$host" "$port" off || return 1
+  # G_SET 总会打开代理，第四个参数是 authenticated。
+  # 原配置有非空 host 时先写回 host/port（关认证），原来若是关的再 G_STATE off；
+  # 原配置从未设置过（host 为空）时直接关闭代理状态，避免把空 host 传给 G_SET。
+  if [ -n "$host" ]; then
+    networksetup "$G_SET" "$svc" "$host" "$port" off || return 1
+  fi
   if [ "$enabled" != Yes ]; then
     networksetup "$G_STATE" "$svc" off || return 1
   fi
@@ -1014,12 +1048,12 @@ sys_cmd_on() {
   local -a set_hosts=() set_ports=() set_kinds=()
   local -a old_enabled=() old_servers=() old_ports=()
   for k in ${(z)$(kinds_of "$P_KIND")}; do
-    host=${P_HOST:-$(kind_host "$k")}; port=${P_PORT:-$(kind_port "$k")}
+    host=$(plain_host "${P_HOST:-$(kind_host "$k")}"); port=${P_PORT:-$(kind_port "$k")}
     valid_host "$host" || die "主机格式不正确: $host"
     valid_port "$port" || die "端口格式不正确: $port"
     info=$(gui_proxy_tuple "$k" "$P_IFACE") || die "读取 $k 系统代理状态失败 [$P_IFACE]，未修改任何代理"
     IFS='|' read -r enabled server current_port <<<"$info"
-    [ -n "$enabled" ] && [ -n "$server" ] && [ -n "$current_port" ] || die "无法解析 $k 系统代理状态 [$P_IFACE]，未修改任何代理"
+    [[ $enabled == Yes || $enabled == No ]] && [[ $current_port =~ ^[0-9]+$ ]] || die "无法解析 $k 系统代理状态 [$P_IFACE]，未修改任何代理"
     set_kinds+=("$k"); set_hosts+=("$host"); set_ports+=("$port")
     old_enabled+=("$enabled"); old_servers+=("$server"); old_ports+=("$current_port")
   done
@@ -1076,7 +1110,7 @@ sys_cmd_on() {
 }
 
 sys_cmd_off() {
-  local svc line note def rc=0 services_out
+  local rc=0
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_sys; exit 0; }
   [ -z "$P_HOST$P_PORT" ] || die "off 不需要 -H/-P"
@@ -1085,17 +1119,25 @@ sys_cmd_off() {
     P_IFACE=$(resolve_iface_service "$P_IFACE") || exit 1
     gui_off_brief "$P_IFACE" "" </dev/null || rc=1
   else
-    # 同一次操作复用服务列表快照，避免重复查询及进程替换吞掉错误。
-    services_out=$(gui_list_services) || { msg "无法读取网络服务列表，未关闭任何系统代理 ❌"; return 1; }
-    def=$(default_iface_from_list "$services_out") || { msg "网络服务列表为空，未关闭任何系统代理 ❌"; return 1; }
-    while IFS= read -r line; do
-      [ -n "$line" ] || continue
-      svc=${line#\*}; note=""
-      if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
-      if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
-      gui_off_brief "$svc" "$note" </dev/null || rc=1
-    done <<<"$services_out"
+    gui_for_each_service "未关闭任何系统代理" gui_off_brief || rc=1
   fi
+  return $rc
+}
+
+# 遍历全部网络服务并附带 " (已禁用)" / " (默认)" 标签，逐个调用 callback "$svc" "$note" [extra_args...]
+gui_for_each_service() {
+  local err_suffix=$1 fn=$2
+  shift 2
+  local services_out def line svc note rc=0
+  services_out=$(gui_list_services) || { msg "无法读取网络服务列表${err_suffix:+，${err_suffix}} ❌"; return 1; }
+  def=$(default_iface_from_list "$services_out") || { msg "网络服务列表为空${err_suffix:+，${err_suffix}} ❌"; return 1; }
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    svc=${line#\*}; note=""
+    if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
+    if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
+    "$fn" "$svc" "$note" "$@" </dev/null || rc=1
+  done <<<"$services_out"
   return $rc
 }
 
@@ -1187,7 +1229,6 @@ gui_status_brief() {
 }
 
 sys_cmd_status() {
-  local line svc note def rc=0 services_out
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_sys; exit 0; }
   [ -z "$P_HOST$P_PORT" ] || die "status 不需要 -H/-P"
@@ -1200,20 +1241,32 @@ sys_cmd_status() {
   fi
   # 未指定 -i：列出全部网卡的简要状态
   echo "=== 全部网卡的系统代理状态（用 -i <网卡> 查看单张网卡详情）==="
-  services_out=$(gui_list_services) || { msg "无法读取网络服务列表 ❌"; return 1; }
-  def=$(default_iface_from_list "$services_out") || { msg "网络服务列表为空 ❌"; return 1; }
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    svc=${line#\*}; note=""
-    if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
-    if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
-    gui_status_brief "$svc" "$note" "$P_KIND" </dev/null || rc=1
-  done <<<"$services_out"
-  return $rc
+  gui_for_each_service "" gui_status_brief "$P_KIND"
+}
+
+iface_set_disable_until_needed() {
+  local target=$1 want=$2 service device output
+  local want_zh="开启"
+  [ "$want" = off ] && want_zh="关闭"
+  require_macos
+  service=$(iface_service_name "$target") || die "无法读取网络服务信息"
+  [ -n "$service" ] || die "找不到网络服务 \"$target\"；运行 nwx iface 查看网络服务名"
+  device=$(iface_device "$service") || exit 1
+  command -v scutil >/dev/null 2>&1 || die "找不到 scutil，无法修改网络接口选项"
+  output=$(scutil --disable-until-needed "$device" 2>&1) || die "$output"
+  if [[ $output == *" is $want" ]]; then
+    msg "[$service] 的“需要时才启用”选项已${want_zh}，无需调整"
+  elif [[ $output == *" is on" || $output == *" is off" ]]; then
+    need_root
+    output=$(scutil --disable-until-needed "$device" "$want" 2>&1) || die "$output"
+    ok "已${want_zh} [$service] 的“需要时才启用”选项"
+  else
+    die "无法确认 [$service] 的选项状态: $output"
+  fi
 }
 
 cmd_iface() {
-  local sub=${1:-list} service target device output services_out def
+  local sub=${1:-list} service target output services_out def
   if [ $# -gt 0 ]; then shift; fi
   case $sub in
     list|ls|help|-h|--help)
@@ -1236,8 +1289,7 @@ cmd_iface() {
       target=$1
       service=$(iface_service_name "$target") || die "无法读取网络服务信息"
       [ -n "$service" ] || die "找不到网络服务或设备 \"$target\"；运行 nwx iface 查看网络服务名"
-      output=$(networksetup -listallnetworkservices 2>/dev/null) || die "无法读取网络服务列表"
-      services_out=$(printf '%s\n' "$output" | sed '1d') || die "无法解析网络服务列表"
+      services_out=$(gui_list_services) || die "无法读取网络服务列表"
       local -a services=()
       local svc_line
       while IFS= read -r svc_line; do
@@ -1262,41 +1314,11 @@ cmd_iface() {
       ;;
     disable-unless-needed)
       [ $# -eq 1 ] || die "用法: nwx iface disable-unless-needed <网卡>"
-      require_macos
-      target=$1
-      service=$(iface_service_name "$target") || die "无法读取网络服务信息"
-      [ -n "$service" ] || die "找不到网络服务 \"$target\"；运行 nwx iface 查看网络服务名"
-      device=$(iface_device "$service") || exit 1
-      command -v scutil >/dev/null 2>&1 || die "找不到 scutil，无法修改网络接口选项"
-      output=$(scutil --disable-until-needed "$device" 2>&1) || die "$output"
-      if [[ $output == *" is on" ]]; then
-        msg "[$service] 的“需要时才启用”选项已开启，无需调整"
-      elif [[ $output == *" is off" ]]; then
-        need_root
-        output=$(scutil --disable-until-needed "$device" on 2>&1) || die "$output"
-        ok "已开启 [$service] 的“需要时才启用”选项"
-      else
-        die "无法确认 [$service] 的选项状态: $output"
-      fi
+      iface_set_disable_until_needed "$1" on
       ;;
     enable-when-needed)
       [ $# -eq 1 ] || die "用法: nwx iface enable-when-needed <网卡>"
-      require_macos
-      target=$1
-      service=$(iface_service_name "$target") || die "无法读取网络服务信息"
-      [ -n "$service" ] || die "找不到网络服务 \"$target\"；运行 nwx iface 查看网络服务名"
-      device=$(iface_device "$service") || exit 1
-      command -v scutil >/dev/null 2>&1 || die "找不到 scutil，无法修改网络接口选项"
-      output=$(scutil --disable-until-needed "$device" 2>&1) || die "$output"
-      if [[ $output == *" is on" ]]; then
-        need_root
-        output=$(scutil --disable-until-needed "$device" off 2>&1) || die "$output"
-        ok "已关闭 [$service] 的“需要时才启用”选项"
-      elif [[ $output == *" is off" ]]; then
-        msg "[$service] 的“需要时才启用”选项已关闭，无需调整"
-      else
-        die "无法确认 [$service] 的选项状态: $output"
-      fi
+      iface_set_disable_until_needed "$1" off
       ;;
     *) die "未知子命令: iface $sub；运行 nwx help iface 查看用法" ;;
   esac
@@ -1329,7 +1351,7 @@ EOF
 }
 
 term_cmd_on() {
-  local k v host port url_host_value existing_np merged
+  local k v host port url_host_value merged
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_term >&2; exit 0; }
   [ "$P_IFACE_GIVEN" = 0 ] || die "term 不支持 -i"
@@ -1345,9 +1367,8 @@ term_cmd_on() {
       ok "终端代理 [$v = $T_SCHEME://$url_host_value:$port] 已设置 ✅"
     done
   done
-  # 合并 no_proxy：如果用户已有设置，将本地网段追加到末尾（去重）。
+  # 合并 no_proxy / NO_PROXY：分别保留各自原有条目并追加缺失的本地网段（去重）。
   # Keep independent snapshots so off can restore unset, empty, and distinct values.
-  existing_np="${no_proxy:-${NO_PROXY:-}}"
   if [ "$(env_value __NWX_NO_PROXY_ACTIVE)" != 1 ]; then
     printf 'export __NWX_NO_PROXY_LOWER_SET=%q\n' "${no_proxy+x}"
     printf 'export __NWX_NO_PROXY_LOWER=%q\n' "${no_proxy-}"
@@ -1355,29 +1376,29 @@ term_cmd_on() {
     printf 'export __NWX_NO_PROXY_UPPER=%q\n' "${NO_PROXY-}"
     printf 'export __NWX_NO_PROXY_ACTIVE=1\n'
   fi
-  if [ -n "$existing_np" ]; then
-    # 检查是否已经包含所有必要的本地地址
-    local need_append=0
-    local -a existing_parts=( ${(s:,:)existing_np} )
-    local required_part
-    for required_part in ${(s:,:)TERM_NO_PROXY}; do
-      (( ${existing_parts[(Ie)$required_part]} )) || { need_append=1; break; }
-    done
-    if (( need_append )); then
-      merged="$existing_np"
+  local np_var cur_np need_append required_part
+  local -a cur_parts=()
+  for np_var in no_proxy NO_PROXY; do
+    cur_np=$(env_value "$np_var")
+    if [ -n "$cur_np" ]; then
+      need_append=0
+      cur_parts=( ${(s:,:)cur_np} )
+      merged="$cur_np"
       for required_part in ${(s:,:)TERM_NO_PROXY}; do
-        (( ${existing_parts[(Ie)$required_part]} )) || merged+=",$required_part"
+        if ! (( ${cur_parts[(Ie)$required_part]} )); then
+          need_append=1
+          merged+=",$required_part"
+        fi
       done
-      printf 'export no_proxy=%q\n' "$merged"
-      printf 'export NO_PROXY=%q\n' "$merged"
-      ok "终端代理 [no_proxy/NO_PROXY] 已合并本地网段 ✅"
+      if (( need_append )); then
+        printf 'export %s=%q\n' "$np_var" "$merged"
+        ok "终端代理 [$np_var] 已合并本地网段 ✅"
+      fi
+    else
+      printf 'export %s=%q\n' "$np_var" "$TERM_NO_PROXY"
+      ok "终端代理 [$np_var] 已补充本地网段 ✅"
     fi
-  else
-    for v in no_proxy NO_PROXY; do
-      printf 'export %s=%q\n' "$v" "$TERM_NO_PROXY"
-      ok "终端代理 [$v] 已补充本地网段 ✅"
-    done
-  fi
+  done
 }
 
 term_cmd_off() {
@@ -1489,7 +1510,7 @@ EOF
 
 # ======================== status / install ========================
 cmd_status() {
-  local k v line svc note def rc=0 ss_rc route_out services_out
+  local k v rc=0 ss_rc route_out
   [ $# -eq 0 ] || die "用法: nwx status"
   echo "== Shadowsocks =="
   # “未启动”是正常状态；无法查询进程归属才是真正的错误。
@@ -1500,24 +1521,7 @@ cmd_status() {
   echo
   if command -v networksetup >/dev/null 2>&1; then
     echo "== 系统代理（各网卡）=="
-    if services_out=$(gui_list_services); then
-      if def=$(default_iface_from_list "$services_out"); then
-        while IFS= read -r line; do
-          [ -n "$line" ] || continue
-          svc=${line#\*}
-          note=""
-          if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
-          if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
-          gui_status_brief "$svc" "$note" all </dev/null || rc=1
-        done <<<"$services_out"
-      else
-        msg "网络服务列表为空 ❌"
-        rc=1
-      fi
-    else
-      msg "无法读取网络服务列表 ❌"
-      rc=1
-    fi
+    gui_for_each_service "" gui_status_brief all || rc=1
     echo
   fi
   echo "== 终端代理 (当前 shell) =="
