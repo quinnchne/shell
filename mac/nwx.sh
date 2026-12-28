@@ -770,9 +770,9 @@ ss_cmd_start() {
   fi
   rm -f "$ss_err_file"
 
-  # 守护进程写 pid 文件有延迟，最多等 3 秒
+  # 守护进程写 pid 文件和监听端口有延迟，最多等 10 秒
   pid=""; i=0
-  while [ $i -lt 30 ]; do
+  while [ $i -lt 100 ]; do
     if pid=$(ss_pid); then
       seen=$pid
       if (( have_lsof )); then
@@ -780,6 +780,8 @@ ss_cmd_start() {
       else
         kill -0 "$pid" 2>/dev/null && break
       fi
+    elif [[ -n $seen ]] && ! kill -0 "$seen" 2>/dev/null; then
+      break
     fi
     pid=""; sleep 0.1; i=$((i+1))
   done
@@ -1124,20 +1126,24 @@ sys_cmd_off() {
   return $rc
 }
 
-# 遍历全部网络服务并附带 " (已禁用)" / " (默认)" 标签，逐个调用 callback "$svc" "$note" [extra_args...]
+# 遍历全部网络服务（顺序与 nwx iface 一致：默认网卡排第一，其余保持系统顺序）
+# 并附带 " (已禁用)" / " (默认)" 标签，逐个调用 callback "$svc" "$note" [extra_args...]
 gui_for_each_service() {
   local err_suffix=$1 fn=$2
   shift 2
-  local services_out def line svc note rc=0
+  local services_out ordered line svc note is_first=1 rc=0
   services_out=$(gui_list_services) || { msg "无法读取网络服务列表${err_suffix:+，${err_suffix}} ❌"; return 1; }
-  def=$(default_iface_from_list "$services_out") || { msg "网络服务列表为空${err_suffix:+，${err_suffix}} ❌"; return 1; }
+  ordered=$(default_iface_from_list "$services_out" order) || { msg "网络服务列表为空${err_suffix:+，${err_suffix}} ❌"; return 1; }
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     svc=${line#\*}; note=""
     if [ "$svc" != "$line" ]; then note=" (已禁用)"; fi
-    if [ "$svc" = "$def" ]; then note="$note (默认)"; fi
+    if [ "$is_first" = 1 ]; then
+      note="$note (默认)"
+      is_first=0
+    fi
     "$fn" "$svc" "$note" "$@" </dev/null || rc=1
-  done <<<"$services_out"
+  done <<<"$ordered"
   return $rc
 }
 
@@ -1153,7 +1159,7 @@ gui_list_services() {
   printf '%s\n' "$NWX_ALL_SERVICES_CACHE"
 }
 
-# 默认只返回服务名；list 模式用同一次检测结果展示所有服务，不改变系统服务顺序。
+# 默认只返回服务名；order 模式按与 list 相同的顺序输出原始服务行；list 模式用同一次检测结果展示所有服务，不改变系统服务顺序。
 default_iface_from_list() {
   local list=$1 mode=${2:-name} pairs routes active links
   pairs=$(nwx_get_service_order | service_order_pairs)
@@ -1185,6 +1191,7 @@ default_iface_from_list() {
     }
     NF {
       total++
+      raw[total]=$0
       disabled[total]=sub(/^\*/, "")
       name[total]=$0
       d=device[$0]
@@ -1200,6 +1207,11 @@ default_iface_from_list() {
     END {
       if (!best) exit 1
       if (mode=="name") {print name[best]; exit}
+      if (mode=="order") {
+        print raw[best]
+        for (i=1;i<=total;i++) if (i!=best) print raw[i]
+        exit
+      }
       print "  网络服务                 设备名     状态"
       show(best)
       for (i=1;i<=total;i++) if (i!=best) show(i)
