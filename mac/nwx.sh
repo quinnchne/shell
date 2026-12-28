@@ -51,10 +51,10 @@ INSTALL_PATH="${NWX_INSTALL_PATH:-$HOME/.local/bin/nwx}"   # install 在此创�
 # =========================================================
 
 # ======================== 通用函数 ========================
-ok() { echo "$*" >&2; }
-warn() { echo "警告: $*" >&2; }
-die() { echo "错误: $*" >&2; exit 1; }
-msg() { echo "$@" >&2; }
+ok() { print -r -- "$*" >&2; }
+warn() { print -r -- "警告: $*" >&2; }
+die() { print -r -- "错误: $*" >&2; exit 1; }
+msg() { print -r -- "$@" >&2; }
 
 SS_PROC_NAME="$(basename "$SS_BIN")"
 
@@ -150,7 +150,7 @@ ipv6_canonical() {
 valid_host() {
   local host=$1 part
   if [[ $host != *:* ]]; then
-    if [[ $host =~ ^[0-9.]+$ ]]; then valid_ip "$host"; return; fi
+    if [[ $host =~ ^[0-9.]+$ ]]; then valid_ip "$host" && [[ $host != 0.0.0.0 ]]; return; fi
     # 主机名按 RFC 1123：字母/数字/连字符，且每段不能以连字符开头或结尾（不允许下划线）
     [[ $host =~ ^[A-Za-z0-9][A-Za-z0-9-]*([.][A-Za-z0-9][A-Za-z0-9-]*)*$ ]] || return 1
     (( ${#host} <= 253 )) || return 1
@@ -265,13 +265,15 @@ route_verify() {
 }
 
 # ======================== route：静态路由 ========================
-# 缓存网络服务顺序查询结果，避免重复调用 networksetup
+# 缓存网络服务顺序查询结果，避免重复调用 networksetup。
+# 注意：必须在当前 shell 中调用 nwx_load_service_order（不要放在 $(...) 或管道中），
+# 才能在父 shell 中保留缓存并被后续子 shell 继承。
 typeset -g NWX_SERVICE_ORDER_CACHE=""
-nwx_get_service_order() {
+nwx_load_service_order() {
   if [ -z "$NWX_SERVICE_ORDER_CACHE" ]; then
-    NWX_SERVICE_ORDER_CACHE=$(networksetup -listnetworkserviceorder 2>/dev/null) || return 1
+    NWX_SERVICE_ORDER_CACHE=$(LC_ALL=C networksetup -listnetworkserviceorder 2>/dev/null) || return 1
   fi
-  printf '%s\n' "$NWX_SERVICE_ORDER_CACHE"
+  return 0
 }
 
 # 把 listnetworkserviceorder 的原始输出（stdin）解析成每行 "服务名<TAB>设备名"。
@@ -302,46 +304,34 @@ dev_of_service() { awk -F'\t' -v s="$1" '$1==s{print $2; exit}'; }
 
 # 把硬件端口名解析成设备名（如 "Thunderbolt Bridge"）
 device_of_hardware_port() {
-  networksetup -listallhardwareports 2>/dev/null | awk -v rp="$1" '
+  LC_ALL=C networksetup -listallhardwareports 2>/dev/null | awk -v rp="$1" '
     $0 == "Hardware Port: " rp { found=1; next }
     found && /^Device: / { print $2; exit }
     /^Hardware Port: / { found=0 }'
 }
 
-# 把网卡标识解析成 "设备名\n服务名"（两行，服务名可能为空）。
-# 支持设备名、网络服务名和硬件端口名三种写法。
-iface_resolve() {
-  local name=$1 output pairs dev svc
-  output=$(nwx_get_service_order) || return 1
-  pairs=$(printf '%s\n' "$output" | service_order_pairs)
-  if ifconfig "$name" >/dev/null 2>&1; then
-    dev=$name                                 # 直接是设备名
-  else
-    dev=$(printf '%s\n' "$pairs" | dev_of_service "$name")   # 是网络服务名
-    [ -n "$dev" ] || dev=$(device_of_hardware_port "$name")  # 是硬件端口名
-    [ -n "$dev" ] || return 1
-  fi
-  svc=$(printf '%s\n' "$pairs" | svc_of_device "$dev")
-  print -r -- "$dev"
-  print -r -- "$svc"
-  return 0
-}
-
-# 把网卡标识解析成 ifconfig 的设备名（如 en0），供 route -ifscope 使用：
-# route -ifscope 认的是设备名，不是 networksetup 的网络服务名，这里做一层转换，
-# 允许直接传设备名，或传 networksetup 的网络服务名（如 "iPhone USB"）
+# 把网卡标识解析成 ifconfig 的设备名（如 en0），供 route -ifscope / scutil 使用：
+# 支持直接传设备名、networksetup 网络服务名（如 "iPhone USB"）或硬件端口名。
 iface_device() {
-  local name=$1 resolved dev
-  resolved=$(iface_resolve "$name") || die "找不到网卡 \"$name\" 对应的系统设备名；用 nwx iface 查看网络服务名，或用 ifconfig 查看的设备名（如 en0）"
-  dev=${resolved%%$'\n'*}
-  echo "$dev"
+  local name=$1 pairs dev
+  if [[ $name != -* ]] && ifconfig -- "$name" >/dev/null 2>&1; then
+    print -r -- "$name"
+    return 0
+  fi
+  nwx_load_service_order || die "无法读取网络服务信息，请检查 networksetup 是否可用"
+  pairs=$(printf '%s\n' "$NWX_SERVICE_ORDER_CACHE" | service_order_pairs)
+  dev=$(printf '%s\n' "$pairs" | dev_of_service "$name")
+  [ -n "$dev" ] || dev=$(device_of_hardware_port "$name")
+  [ -n "$dev" ] || die "找不到网卡 \"$name\" 对应的系统设备名；用 nwx iface 查看网络服务名，或用 ifconfig 查看的设备名（如 en0）"
+  print -r -- "$dev"
 }
 
-# 把网卡标识解析成 networksetup 网络服务名
+# 把网卡标识解析成 networksetup 网络服务名。
+# 返回码约定：无法读取网络服务列表返回 1；查询正常但无匹配时输出空并返回 0。
 iface_service_name() {
-  local name=$1 resolved pairs svc dev
-  resolved=$(nwx_get_service_order 2>/dev/null) || return 1
-  pairs=$(printf '%s\n' "$resolved" | service_order_pairs)
+  local name=$1 pairs svc dev
+  nwx_load_service_order || return 1
+  pairs=$(printf '%s\n' "$NWX_SERVICE_ORDER_CACHE" | service_order_pairs)
   # 直接是网络服务名？
   svc=$(printf '%s\n' "$pairs" | awk -F'\t' -v w="$name" '$1==w{print $1; exit}')
   [ -n "$svc" ] && { print -r -- "$svc"; return 0; }
@@ -350,7 +340,7 @@ iface_service_name() {
   [ -n "$svc" ] && { print -r -- "$svc"; return 0; }
   # 是硬件端口名？先转设备名，再取服务名
   dev=$(device_of_hardware_port "$name")
-  [ -n "$dev" ] || return 1
+  [ -n "$dev" ] || return 0
   svc=$(printf '%s\n' "$pairs" | svc_of_device "$dev")
   [ -n "$svc" ] && print -r -- "$svc"
   return 0
@@ -469,7 +459,7 @@ route_cmd_check() {
   local output
   [ $# -eq 1 ] || die "用法: nwx route check <IP>"
   valid_ip "$1" || die "请提供合法 IP，例如: nwx route check 10.104.1.1"
-  output=$(LC_ALL=C route -n get "$1") || return $?
+  output=$(route_run get "$1") || { msg "查询路由失败: $output"; return 1; }
   printf '%s\n' "$output" | grep -E "route to|gateway|interface"
 }
 
@@ -785,12 +775,6 @@ ss_cmd_start() {
     fi
     pid=""; sleep 0.1; i=$((i+1))
   done
-  if [ -z "$pid" ] && (( ! have_lsof )); then
-    leftover=$(<"$SS_PID_FILE" 2>/dev/null) || leftover=""
-    if [[ -n $leftover ]] && ss_owned "$leftover"; then
-      pid=$leftover
-    fi
-  fi
   if [ -z "$pid" ]; then
     leftover=$seen
     if [ -z "$leftover" ] && [[ -f $SS_PID_FILE && ! -L $SS_PID_FILE ]]; then
@@ -949,28 +933,30 @@ require_macos() {
 
 resolve_iface_service() {
   local svc
+  nwx_load_service_order || die "无法读取网络服务信息，请检查 networksetup 是否可用"
   svc=$(iface_service_name "$1") || die "无法读取网络服务信息，请检查 networksetup 是否可用"
   [ -n "$svc" ] || die "找不到网卡(网络服务): $1（运行 nwx iface 查看全部网卡，用 -i 指定）"
-  echo "$svc"
+  print -r -- "$svc"
 }
 
 # One networksetup GET; prints Enabled|Server|Port
 gui_proxy_tuple() {
   local output
   gui_flags "$1"
-  output=$(networksetup "$G_GET" "$2" 2>/dev/null) || return 1
+  output=$(LC_ALL=C networksetup "$G_GET" "$2" 2>/dev/null) || return 1
   printf '%s\n' "$output" | awk -F': ' '$1=="Enabled"{e=$2} $1=="Server"{s=$2} $1=="Port"{p=$2} END{print e "|" s "|" p}'
 }
 
 gui_set_one() {
-  local kind=$1 svc=$2 host port=$4
+  local kind=$1 svc=$2 host port=$4 en=${5:-} server=${6:-} cur_port=${7:-} info
   host=$(plain_host "$3")
-  local info en server cur_port
-  info=$(gui_proxy_tuple "$kind" "$svc") || {
-    echo "读取 $kind 系统代理状态失败 [$svc] ❌" >&2
-    return 1
-  }
-  IFS='|' read -r en server cur_port <<<"$info"
+  if [ -z "$en" ]; then
+    info=$(gui_proxy_tuple "$kind" "$svc") || {
+      echo "读取 $kind 系统代理状态失败 [$svc] ❌" >&2
+      return 1
+    }
+    IFS='|' read -r en server cur_port <<<"$info"
+  fi
   if [ "$en" = "Yes" ] && [ "$server" = "$host" ] && [ "$cur_port" = "$port" ]; then
     msg "网卡 [$svc] 的 $kind 系统代理已是 [$host:$port] ✅"
     return 0
@@ -1036,17 +1022,19 @@ gui_off_brief() {
 }
 
 sys_cmd_on() {
-  local k host port rc=0 set_ok=1 info enabled server current_port i
+  local k host port rc=0 set_ok=1 touched=0 info enabled server current_port i existing_out
   parse_proxy_args "$@"
   [ "$P_HELP" = 1 ] && { help_sys; exit 0; }
   require_macos
+  nwx_load_service_order || die "无法读取网络服务信息，请检查 networksetup 是否可用"
   if [ "$P_IFACE_GIVEN" = 1 ]; then
     P_IFACE=$(resolve_iface_service "$P_IFACE") || exit 1
   else
+    gui_load_all_services || die "无法读取网络服务列表或确定默认网卡"
     P_IFACE=$(default_iface) || die "无法读取网络服务列表或确定默认网卡"
   fi
   ensure_ss_running || return $?
-  # 先验证所有代理参数合法，再开始设置，避免部分失败
+  # 先验证所有代理参数合法并读取当前代理状态与绕过域名，再开始修改，避免无谓回滚
   local -a set_hosts=() set_ports=() set_kinds=()
   local -a old_enabled=() old_servers=() old_ports=()
   for k in ${(z)$(kinds_of "$P_KIND")}; do
@@ -1059,12 +1047,19 @@ sys_cmd_on() {
     set_kinds+=("$k"); set_hosts+=("$host"); set_ports+=("$port")
     old_enabled+=("$enabled"); old_servers+=("$server"); old_ports+=("$current_port")
   done
-  # 逐个设置代理
+  # 读取失败时绝不能继续写默认列表，否则可能覆盖用户已有的绕过域名。
+  existing_out=$(LC_ALL=C networksetup -getproxybypassdomains "$P_IFACE" 2>/dev/null) || \
+    die "读取网卡 [$P_IFACE] 的现有绕过域名失败，未修改任何代理 ❌"
+  # 逐个设置代理；任一项失败立即停止并仅回滚已触及的项
   for ((i=1; i<=${#set_kinds[@]}; i++)); do
-    gui_set_one "${set_kinds[i]}" "$P_IFACE" "${set_hosts[i]}" "${set_ports[i]}" || { rc=1; set_ok=0; }
+    touched=$i
+    if ! gui_set_one "${set_kinds[i]}" "$P_IFACE" "${set_hosts[i]}" "${set_ports[i]}" \
+        "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}"; then
+      rc=1; set_ok=0; break
+    fi
   done
   if [ "$set_ok" -eq 0 ]; then
-    for ((i=1; i<=${#set_kinds[@]}; i++)); do
+    for ((i=1; i<=touched; i++)); do
       gui_restore_one "${set_kinds[i]}" "$P_IFACE" "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}" || msg "回滚 ${set_kinds[i]} 系统代理失败 [$P_IFACE]"
     done
     msg "系统代理设置失败，已尝试恢复操作前状态 ❌"
@@ -1072,15 +1067,7 @@ sys_cmd_on() {
   fi
   # 所有代理都设置成功后再更新绕过域名
   local -a merged_bypass=()
-  local existing_out d
-  # 读取失败时绝不能继续写默认列表，否则可能覆盖用户已有的绕过域名。
-  if ! existing_out=$(LC_ALL=C networksetup -getproxybypassdomains "$P_IFACE" 2>/dev/null); then
-    msg "读取网卡 [$P_IFACE] 的现有绕过域名失败，未修改绕过域名 ❌"
-    for ((i=1; i<=${#set_kinds[@]}; i++)); do
-      gui_restore_one "${set_kinds[i]}" "$P_IFACE" "${old_enabled[i]}" "${old_servers[i]}" "${old_ports[i]}" || msg "回滚 ${set_kinds[i]} 系统代理失败 [$P_IFACE]"
-    done
-    return 1
-  fi
+  local d
   # 用小写键做去重判断（大小写不敏感），但保留原始大小写写回列表，
   # 避免 *.Local 和 *.local 这类只有大小写不同的域名被当成两条不同记录各自保留。
   local -A seen_bypass=()
@@ -1131,9 +1118,10 @@ sys_cmd_off() {
 gui_for_each_service() {
   local err_suffix=$1 fn=$2
   shift 2
-  local services_out ordered line svc note is_first=1 rc=0
-  services_out=$(gui_list_services) || { msg "无法读取网络服务列表${err_suffix:+，${err_suffix}} ❌"; return 1; }
-  ordered=$(default_iface_from_list "$services_out" order) || { msg "网络服务列表为空${err_suffix:+，${err_suffix}} ❌"; return 1; }
+  local ordered line svc note is_first=1 rc=0
+  gui_load_all_services || { msg "无法读取网络服务列表${err_suffix:+，${err_suffix}} ❌"; return 1; }
+  nwx_load_service_order || { msg "无法读取网络服务顺序${err_suffix:+，${err_suffix}} ❌"; return 1; }
+  ordered=$(default_iface_from_list "$NWX_ALL_SERVICES_CACHE" order) || { msg "网络服务列表为空${err_suffix:+，${err_suffix}} ❌"; return 1; }
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     svc=${line#\*}; note=""
@@ -1147,22 +1135,23 @@ gui_for_each_service() {
   return $rc
 }
 
-# 列出所有网络服务（去掉首行说明）；被禁用的服务名称前带 *。
-# 不用 networksetup | sed 直接掩盖底层错误。
+# 加载所有网络服务到缓存变量（去掉首行说明）；被禁用的服务名称前带 *。
+# 必须在当前 shell 中调用（不要放在 $(...) 中）才能保留缓存。
 typeset -g NWX_ALL_SERVICES_CACHE=""
-gui_list_services() {
+gui_load_all_services() {
   if [ -z "$NWX_ALL_SERVICES_CACHE" ]; then
     local output
-    output=$(networksetup -listallnetworkservices 2>/dev/null) || return 1
+    output=$(LC_ALL=C networksetup -listallnetworkservices 2>/dev/null) || return 1
     NWX_ALL_SERVICES_CACHE=$(printf '%s\n' "$output" | sed '1d')
   fi
-  printf '%s\n' "$NWX_ALL_SERVICES_CACHE"
+  return 0
 }
 
 # 默认只返回服务名；order 模式按与 list 相同的顺序输出原始服务行；list 模式用同一次检测结果展示所有服务，不改变系统服务顺序。
 default_iface_from_list() {
   local list=$1 mode=${2:-name} pairs routes active links
-  pairs=$(nwx_get_service_order | service_order_pairs)
+  nwx_load_service_order || return 1
+  pairs=$(printf '%s\n' "$NWX_SERVICE_ORDER_CACHE" | service_order_pairs)
   routes=$({
     LC_ALL=C route -n get default 2>/dev/null
     LC_ALL=C route -n get -inet6 default 2>/dev/null
@@ -1220,9 +1209,9 @@ default_iface_from_list() {
 }
 
 default_iface() {
-  local services_out
-  services_out=$(gui_list_services) || return 1
-  default_iface_from_list "$services_out"
+  gui_load_all_services || return 1
+  nwx_load_service_order || return 1
+  default_iface_from_list "$NWX_ALL_SERVICES_CACHE"
 }
 
 # 单张网卡的详细状态
@@ -1299,16 +1288,17 @@ iface_set_disable_until_needed() {
   local want_zh="开启"
   [ "$want" = off ] && want_zh="关闭"
   require_macos
+  nwx_load_service_order || die "无法读取网络服务信息"
   service=$(iface_service_name "$target") || die "无法读取网络服务信息"
   [ -n "$service" ] || die "找不到网络服务 \"$target\"；运行 nwx iface 查看网络服务名"
   device=$(iface_device "$service") || exit 1
   command -v scutil >/dev/null 2>&1 || die "找不到 scutil，无法修改网络接口选项"
-  output=$(scutil --disable-until-needed "$device" 2>&1) || die "$output"
+  output=$(LC_ALL=C scutil --disable-until-needed "$device" 2>&1) || die "$output"
   if [[ $output == *" is $want" ]]; then
     msg "[$service] 的“需要时才启用”选项已${want_zh}，无需调整"
   elif [[ $output == *" is on" || $output == *" is off" ]]; then
     need_root
-    output=$(scutil --disable-until-needed "$device" "$want" 2>&1) || die "$output"
+    output=$(LC_ALL=C scutil --disable-until-needed "$device" "$want" 2>&1) || die "$output"
     ok "已${want_zh} [$service] 的“需要时才启用”选项"
   else
     die "无法确认 [$service] 的选项状态: $output"
@@ -1316,7 +1306,7 @@ iface_set_disable_until_needed() {
 }
 
 cmd_iface() {
-  local sub=${1:-list} service target services_out
+  local sub=${1:-list} service target
   if [ $# -gt 0 ]; then shift; fi
   case $sub in
     list|ls|help|-h|--help)
@@ -1326,22 +1316,24 @@ cmd_iface() {
         return 0
       fi
       require_macos
-      services_out=$(gui_list_services) || die "无法读取网络服务列表"
-      default_iface_from_list "$services_out" list || die "无法确定默认网卡"
+      gui_load_all_services || die "无法读取网络服务列表"
+      nwx_load_service_order || die "无法读取网络服务信息"
+      default_iface_from_list "$NWX_ALL_SERVICES_CACHE" list || die "无法确定默认网卡"
       ;;
     first|move-first)
       [ $# -eq 1 ] || die "用法: nwx iface first <网卡>"
       require_macos
       target=$1
+      nwx_load_service_order || die "无法读取网络服务信息"
       service=$(iface_service_name "$target") || die "无法读取网络服务信息"
       [ -n "$service" ] || die "找不到网络服务或设备 \"$target\"；运行 nwx iface 查看网络服务名"
-      services_out=$(gui_list_services) || die "无法读取网络服务列表"
+      gui_load_all_services || die "无法读取网络服务列表"
       local -a services=()
       local svc_line
       while IFS= read -r svc_line; do
         [ -n "$svc_line" ] || continue
         services+=("${svc_line#\*}")
-      done <<<"$services_out"
+      done <<<"$NWX_ALL_SERVICES_CACHE"
       local -a ordered=("$service")
       local item
       for item in "${services[@]}"; do
@@ -1422,18 +1414,25 @@ term_cmd_on() {
     printf 'export __NWX_NO_PROXY_UPPER=%q\n' "${NO_PROXY-}"
     printf 'export __NWX_NO_PROXY_ACTIVE=1\n'
   fi
-  local np_var cur_np need_append required_part
-  local -a cur_parts=()
+  local np_var cur_np need_append required_part p
+  local -a cur_parts=() norm_parts=()
   for np_var in no_proxy NO_PROXY; do
     cur_np=$(env_value "$np_var")
     if [ -n "$cur_np" ]; then
       need_append=0
       cur_parts=( ${(s:,:)cur_np} )
+      norm_parts=()
+      for p in "${cur_parts[@]}"; do
+        while [[ $p == [[:space:]]* ]]; do p=${p#?}; done
+        while [[ $p == *[[:space:]] ]]; do p=${p%?}; done
+        [ -n "$p" ] && norm_parts+=("$p")
+      done
       merged="$cur_np"
+      while [[ $merged == *[,[:space:]] ]]; do merged=${merged%?}; done
       for required_part in ${(s:,:)TERM_NO_PROXY}; do
-        if ! (( ${cur_parts[(Ie)$required_part]} )); then
+        if ! (( ${norm_parts[(Ie)$required_part]} )); then
           need_append=1
-          merged+=",$required_part"
+          merged="${merged:+$merged,}$required_part"
         fi
       done
       if (( need_append )); then
@@ -1514,18 +1513,14 @@ term_cmd_status() {
   [ -z "$P_HOST$P_PORT" ] || die "status 不需要 -H/-P"
   for k in ${(z)$(kinds_of "$P_KIND")}; do
     term_vars "$k"
-    value=""
     for v in ${(z)T_VARS}; do
-      if [ -n "$(env_value "$v")" ]; then
-        value=$(env_value "$v")
-        break
+      value=$(env_value "$v")
+      if [ -n "$value" ]; then
+        print -r -- "终端代理 [$v] 已设置: $value ✅"
+      else
+        print -r -- "终端代理 [$v] 未设置 ❌"
       fi
     done
-    if [ -n "$value" ]; then
-      echo "终端代理 [$k] 已设置: $value ✅"
-    else
-      echo "终端代理 [$k] 未设置 ❌"
-    fi
   done
 }
 
@@ -1601,7 +1596,7 @@ resolve_path() {
     esac
   done
   dir=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P) || return 1
-  echo "${dir}/$(basename "$p")"
+  print -r -- "${dir}/$(basename "$p")"
 }
 
 cmd_install() {
